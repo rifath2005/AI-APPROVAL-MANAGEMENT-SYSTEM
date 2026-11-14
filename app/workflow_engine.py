@@ -130,7 +130,11 @@ def submit_and_route_request(db, user: dict, payload: dict, has_attachment: bool
     now = utcnow_iso()
     request_type = payload.get("request_type", "expense_report")
     amount = float(payload.get("amount") or 0.0)
-    currency = (payload.get("currency") or "USD").upper()
+    raw_curr = payload.get("currency")
+    if request_type == "leave_request":
+        currency = "Days" if not raw_curr or raw_curr.upper() in ("USD", "", "DAYS") else raw_curr
+    else:
+        currency = (raw_curr or "USD").upper()
     amount_usd = to_usd(amount, currency)
     title = payload.get("title", "").strip()
     description = payload.get("description", "").strip()
@@ -254,13 +258,18 @@ def submit_and_route_request(db, user: dict, payload: dict, has_attachment: bool
             """,
             (req_id, user["id"], "Automated approval for routine/low-risk request", now),
         )
+        if request_type == "leave_request":
+            days_str = "day" if amount == 1 else "days"
+            notif_msg = f"Request #{req_id} ({amount:g} {days_str}) was automatically approved under routine leave policy rules."
+        else:
+            notif_msg = f"Request #{req_id} ({amount} {currency}) was automatically approved under low-risk policy rules."
         _notify_user(
             db,
             user["id"],
             req_id,
             "status_update",
             f"Auto-Approved: {title}",
-            f"Request #{req_id} ({amount} {currency}) was automatically approved under low-risk policy rules.",
+            notif_msg,
         )
         append_audit_log(
             db,
@@ -505,6 +514,55 @@ def process_approval_decision(
     req = dict(req_row)
 
     if req["status"] in ("approved", "rejected") or req.get("is_withdrawn"):
+        can_override = (
+            actor["role"] == "admin"
+            or (actor["role"] == "hr" and req.get("request_type") == "leave_request")
+        )
+        if can_override and decision != req["status"]:
+            now = utcnow_iso()
+            old_status = req["status"]
+            db.execute(
+                """
+                UPDATE requests
+                SET status = ?, rejection_reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (decision, rejection_reason or ("POLICY_NON_COMPLIANT" if decision == "rejected" else None), now, request_id),
+            )
+            db.execute(
+                """
+                INSERT INTO approvals (request_id, task_id, approver_id, decision, comment, cycle_time_hours, created_at)
+                VALUES (?, NULL, ?, ?, ?, 0.0, ?)
+                """,
+                (request_id, actor["id"], decision, f"Executive Override by {actor['role'].upper()}: {comment}", now),
+            )
+            append_audit_log(
+                db,
+                actor["id"],
+                actor["username"],
+                "ADMIN_OVERRIDE_DECISION",
+                "request",
+                request_id,
+                {
+                    "previous_status": old_status,
+                    "new_status": decision,
+                    "was_auto_approved": bool(req.get("auto_approved")),
+                    "comment": comment,
+                    "rejection_reason": rejection_reason,
+                },
+                now,
+            )
+            _notify_user(
+                db,
+                req["requester_id"],
+                request_id,
+                "status_update",
+                f"Request #{request_id} Status Changed by {actor['role'].upper()}",
+                f"Your request '{req['title']}' was updated from {old_status} to {decision} by {actor['full_name']} ({actor['role']}): {comment}",
+            )
+            db.commit()
+            return {"request_id": request_id, "status": decision, "override": True}, 200
+
         return {"error": f"Request is already {req['status']}"}, 400
 
     if req["requester_id"] == actor["id"] and actor["role"] != "admin":

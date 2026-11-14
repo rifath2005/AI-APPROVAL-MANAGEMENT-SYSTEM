@@ -441,10 +441,10 @@ def seed_database(db: sqlite3.Connection, seed_mock_requests: bool | None = None
                 status, workflow_id, current_stage_index, ai_recommendation, ai_confidence, ai_risk_score,
                 ai_explanation, is_anomaly, anomaly_score, anomaly_reasons_json, nlp_extracted_json,
                 auto_approved, due_at, created_at, updated_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                user_ids["nadia.patel"], rtype, title, desc, amt, dept, urg,
+                user_ids["nadia.patel"], rtype, title, desc, amt, "Days" if rtype == "leave_request" else "USD", dept, urg,
                 outcome, wf_ids[rtype], rec, 0.91 if outcome == "approved" else 0.88, risk,
                 "Historical seeded record", anom, 0.8 if anom else 0.1,
                 json.dumps(["Blocked keyword / high amount outlier"] if anom else []),

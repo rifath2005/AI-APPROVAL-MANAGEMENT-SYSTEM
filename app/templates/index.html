@@ -425,10 +425,10 @@
                 <input type="text" id="req-title" placeholder="e.g. Conference Flight & Hotel" required />
               </label>
               <div class="form-row">
-                <label style="flex:2;">Amount / Days
+                <label style="flex:2;" id="req-amount-label">Amount
                   <input type="number" step="0.01" id="req-amount" placeholder="0.00" required />
                 </label>
-                <label style="flex:1;">Currency
+                <label style="flex:1;" id="req-currency-label">Currency
                   <select id="req-currency">
                     <option value="USD">USD ($)</option>
                     <option value="EUR">EUR (€)</option>
@@ -439,6 +439,10 @@
                     <option value="JPY">JPY (¥)</option>
                   </select>
                 </label>
+                <div id="req-days-badge" class="hidden" style="flex:1;display:flex;flex-direction:column;justify-content:center;">
+                  <span class="muted small" style="margin-bottom:4px;">Unit</span>
+                  <span style="background:var(--sage-soft);border:1px solid var(--border);padding:8px 12px;border-radius:8px;font-weight:700;font-size:0.85rem;color:var(--primary);text-align:center;">🗓 Working Days</span>
+                </div>
                 <label style="flex:1;">Urgency
                   <select id="req-urgency">
                     <option value="normal">Normal</option>

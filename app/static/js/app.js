@@ -1332,10 +1332,7 @@ function renderRequestsTable() {
     ? list
         .map(
           (r) => {
-            let amtStr = `${Number(r.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })} ${escapeHtml(r.currency || "USD")}`;
-            if (r.currency && r.currency !== "USD" && r.amount_usd) {
-              amtStr += `<br/><span class="muted small">(~$${Number(r.amount_usd).toFixed(2)} USD)</span>`;
-            }
+            let amtStr = formatRequestAmount(r.request_type, r.amount, r.currency, r.amount_usd);
             let statusBadge = `<span class="status-pill status-${r.status}">${r.status}</span>`;
             if (r.is_draft) {
               statusBadge = `<span class="status-pill" style="background:#6B7280;color:#fff;">Draft</span>`;
@@ -1411,6 +1408,21 @@ function humanizeType(type) {
   return map[type] || type.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 
+function formatRequestAmount(reqType, amount, currency = "USD", amountUsd = null) {
+  const num = Number(amount) || 0;
+  const isLeave = reqType === "leave_request" || (currency && ["days", "day"].includes(String(currency).toLowerCase()));
+  if (isLeave) {
+    const daysLabel = num === 1 ? "Day" : "Days";
+    const formattedNum = num % 1 === 0 ? String(num) : num.toFixed(1);
+    return `${formattedNum} ${daysLabel}`;
+  }
+  let str = `${num.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${escapeHtml(currency || "USD")}`;
+  if (currency && currency !== "USD" && amountUsd) {
+    str += ` (~$${Number(amountUsd).toFixed(2)} USD)`;
+  }
+  return str;
+}
+
 function formatDate(isoStr) {
   if (!isoStr) return "-";
   try {
@@ -1460,14 +1472,12 @@ window.openRequestDetail = async (id) => {
 
   const isRequester = state.user && r.requester_id === state.user.id;
   const canWithdraw = isRequester && !r.is_draft && !r.is_withdrawn && r.status !== "approved" && r.status !== "rejected";
+  const canExecutiveOverride =
+    state.user &&
+    (state.user.role === "admin" || (state.user.role === "hr" && r.request_type === "leave_request")) &&
+    ["approved", "rejected"].includes(r.status);
 
-  let formattedAmount = `${Number(r.amount).toLocaleString(undefined, {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })} ${escapeHtml(r.currency || "USD")}`;
-  if (r.currency && r.currency !== "USD" && r.amount_usd) {
-    formattedAmount += ` (~$${Number(r.amount_usd).toFixed(2)} USD)`;
-  }
+  let formattedAmount = formatRequestAmount(r.request_type, r.amount, r.currency, r.amount_usd);
 
   const riskPct = Math.round((r.ai_risk_score || 0) * 100);
   const confPct = Math.round((r.ai_confidence || 0) * 100);
@@ -1506,9 +1516,9 @@ window.openRequestDetail = async (id) => {
         <div class="detail-subvalue">${escapeHtml(r.department || "Company Staff")}</div>
       </div>
       <div class="detail-grid-cell">
-        <div class="detail-label">Total Amount</div>
+        <div class="detail-label">${r.request_type === 'leave_request' ? 'Leave Duration' : 'Total Amount'}</div>
         <div class="detail-value" style="color:var(--primary);">${formattedAmount}</div>
-        <div class="detail-subvalue">Currency: ${escapeHtml(r.currency || "USD")}</div>
+        <div class="detail-subvalue">${r.request_type === 'leave_request' ? 'Unit: Business Days' : 'Currency: ' + escapeHtml(r.currency || 'USD')}</div>
       </div>
       <div class="detail-grid-cell">
         <div class="detail-label">Category / Type</div>
@@ -1660,6 +1670,26 @@ window.openRequestDetail = async (id) => {
       </div>`
         : ""
     }
+
+    <!-- Higher Officials Executive Override Card (Admin & HR) -->
+    ${
+      canExecutiveOverride
+        ? `
+      <div class="card" style="margin-top:20px;border:1.5px dashed #f59e0b;background:rgba(245, 158, 11, 0.06);box-shadow:var(--shadow-md);">
+        <h4 style="margin-top:0;display:flex;align-items:center;gap:8px;color:#f59e0b;">
+          <span>⚖️ Executive Governance Override (${escapeHtml(state.user.role.toUpperCase())})</span>
+        </h4>
+        <p class="muted small" style="margin:0 0 10px;line-height:1.45;">
+          Higher officials have privileged authority to override, modify, or revoke finalized and auto-approved requests with full immutable audit tracking.
+        </p>
+        <textarea id="decision-comment" rows="2" placeholder="Mandatory audit explanation for executive override (e.g. Insufficient leave balance, executive policy correction)..."></textarea>
+        <div class="form-actions" style="margin-top:10px;display:flex;gap:10px;">
+          ${r.status !== "approved" ? `<button class="btn btn-success" style="flex:1;" onclick="submitDecision(${r.id}, 'approved')">✓ Override to Approved</button>` : ""}
+          ${r.status !== "rejected" ? `<button class="btn btn-special" style="flex:1;background:#ef4444;border-color:#ef4444;" onclick="submitDecision(${r.id}, 'rejected')">✕ Revoke &amp; Override to Rejected</button>` : ""}
+        </div>
+      </div>`
+        : ""
+    }
   `;
   showEl(document.getElementById("detail-modal"), true);
 };
@@ -1758,13 +1788,52 @@ document.getElementById("nlp-preview-btn").addEventListener("click", async () =>
   showEl(box, true);
 });
 
+function updateRequestTypeFields() {
+  const reqType = document.getElementById("req-type")?.value;
+  const amountLabel = document.getElementById("req-amount-label");
+  const amountInput = document.getElementById("req-amount");
+  const currLabel = document.getElementById("req-currency-label");
+  const daysBadge = document.getElementById("req-days-badge");
+  const titleInput = document.getElementById("req-title");
+  const descInput = document.getElementById("req-description");
+
+  if (!amountLabel || !amountInput) return;
+  if (reqType === "leave_request") {
+    if (amountLabel.childNodes[0]) amountLabel.childNodes[0].textContent = "Leave Duration (Days) ";
+    amountInput.placeholder = "e.g. 2";
+    amountInput.step = "1";
+    if (currLabel) currLabel.classList.add("hidden");
+    if (daysBadge) daysBadge.classList.remove("hidden");
+    if (titleInput && (!titleInput.value || titleInput.value.includes("Conference"))) {
+      titleInput.placeholder = "e.g. Annual Leave (2 Days)";
+    }
+    if (descInput) {
+      descInput.placeholder = "State the reason and dates for your leave request (e.g. Personal vacation, medical recovery)...";
+    }
+  } else {
+    if (amountLabel.childNodes[0]) amountLabel.childNodes[0].textContent = "Amount ";
+    amountInput.placeholder = "0.00";
+    amountInput.step = "0.01";
+    if (currLabel) currLabel.classList.remove("hidden");
+    if (daysBadge) daysBadge.classList.add("hidden");
+    if (titleInput) {
+      titleInput.placeholder = reqType === "purchase_order" ? "e.g. Office Hardware & Laptops" : "e.g. Conference Flight & Hotel";
+    }
+    if (descInput) {
+      descInput.placeholder = "Describe the business purpose and details of your request...";
+    }
+  }
+}
+document.getElementById("req-type")?.addEventListener("change", updateRequestTypeFields);
+
 document.getElementById("request-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const reqType = document.getElementById("req-type").value;
   const fd = new FormData();
-  fd.append("request_type", document.getElementById("req-type").value);
+  fd.append("request_type", reqType);
   fd.append("title", document.getElementById("req-title").value);
   fd.append("amount", document.getElementById("req-amount").value);
-  fd.append("currency", document.getElementById("req-currency")?.value || "USD");
+  fd.append("currency", reqType === "leave_request" ? "Days" : (document.getElementById("req-currency")?.value || "USD"));
   fd.append("urgency", document.getElementById("req-urgency").value);
   fd.append("description", document.getElementById("req-description").value);
   const fileInput = document.getElementById("req-attachment");
@@ -1779,6 +1848,7 @@ document.getElementById("request-form").addEventListener("submit", async (e) => 
     box.innerHTML = `Created <strong>Request #${res.request_id}</strong> • Status: <strong>${res.status}</strong><br/>${res.ai_evaluation ? res.ai_evaluation.explanation : ""}`;
     showEl(box, true);
     e.target.reset();
+    updateRequestTypeFields();
     loadRequests();
     loadDashboard();
     loadNotifications();
@@ -1790,11 +1860,12 @@ document.getElementById("request-form").addEventListener("submit", async (e) => 
 document.getElementById("save-draft-btn")?.addEventListener("click", async () => {
   const title = document.getElementById("req-title").value.trim();
   if (!title) return alert("Please enter at least a title to save a draft.");
+  const reqType = document.getElementById("req-type").value;
   const fd = new FormData();
-  fd.append("request_type", document.getElementById("req-type").value);
+  fd.append("request_type", reqType);
   fd.append("title", title);
   fd.append("amount", document.getElementById("req-amount").value || "0");
-  fd.append("currency", document.getElementById("req-currency")?.value || "USD");
+  fd.append("currency", reqType === "leave_request" ? "Days" : (document.getElementById("req-currency")?.value || "USD"));
   fd.append("urgency", document.getElementById("req-urgency").value);
   fd.append("description", document.getElementById("req-description").value || "");
   fd.append("is_draft", "true");
@@ -1810,6 +1881,7 @@ document.getElementById("save-draft-btn")?.addEventListener("click", async () =>
     box.innerHTML = `Saved <strong>Draft #${res.request_id}</strong>. You can view or submit it under <em>Requests &amp; Queue</em>.`;
     showEl(box, true);
     document.getElementById("request-form").reset();
+    updateRequestTypeFields();
     loadRequests();
     loadDashboard();
     loadNotifications();
@@ -2107,6 +2179,13 @@ async function loadAdminData() {
         .map((p) => {
           const humanType = humanizeType(p.request_type);
           const blocked = p.blocked_keywords || [];
+          const isLeave = p.request_type === "leave_request";
+          const autoVal = isLeave ? `≤ ${Number(p.auto_approve_max_amount)} Days` : `≤ $${Number(p.auto_approve_max_amount).toLocaleString()}`;
+          const attachVal = isLeave ? `> ${Number(p.require_attachment_above)} Days` : `> $${Number(p.require_attachment_above).toLocaleString()}`;
+          const maxVal = isLeave ? `≤ ${Number(p.max_allowed_amount)} Days` : `≤ $${Number(p.max_allowed_amount).toLocaleString()}`;
+          const autoLabel = isLeave ? "Auto-Approval Limit" : "Auto-Approval Threshold";
+          const attachLabel = isLeave ? "Requires Medical / Proof Doc" : "Requires Receipt / Doc";
+          const maxLabel = isLeave ? "Max Consecutive Leave" : "Max Allowed Amount";
           return `
             <div class="policy-card">
               <div class="policy-card-head">
@@ -2121,16 +2200,16 @@ async function loadAdminData() {
               </div>
               <div class="policy-thresholds-grid">
                 <div class="policy-thresh-cell">
-                  <span class="thresh-label">Auto-Approval Threshold</span>
-                  <span class="thresh-val" style="color:var(--primary);">≤ $${Number(p.auto_approve_max_amount).toLocaleString()}</span>
+                  <span class="thresh-label">${autoLabel}</span>
+                  <span class="thresh-val" style="color:var(--primary);">${autoVal}</span>
                 </div>
                 <div class="policy-thresh-cell">
-                  <span class="thresh-label">Requires Receipt / Doc</span>
-                  <span class="thresh-val">> $${Number(p.require_attachment_above).toLocaleString()}</span>
+                  <span class="thresh-label">${attachLabel}</span>
+                  <span class="thresh-val">${attachVal}</span>
                 </div>
                 <div class="policy-thresh-cell">
-                  <span class="thresh-label">Max Allowed Amount</span>
-                  <span class="thresh-val">≤ $${Number(p.max_allowed_amount).toLocaleString()}</span>
+                  <span class="thresh-label">${maxLabel}</span>
+                  <span class="thresh-val">${maxVal}</span>
                 </div>
               </div>
               ${

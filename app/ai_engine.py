@@ -254,15 +254,25 @@ class LocalAIEngine:
                 anomaly_reasons.append(f"Blocked keyword match: {', '.join(blocked_hits)}")
 
             if amount_usd > float(policy["max_allowed_amount"]):
-                compliance_issues.append(
-                    f"Amount {amount} {currency} (~${amount_usd:.2f} USD) exceeds policy max ${policy['max_allowed_amount']}"
-                )
+                if rtype == "leave_request":
+                    compliance_issues.append(
+                        f"Leave duration {amount:g} days exceeds policy maximum allowed duration of {float(policy['max_allowed_amount']):g} days"
+                    )
+                else:
+                    compliance_issues.append(
+                        f"Amount {amount} {currency} (~${amount_usd:.2f} USD) exceeds policy max ${policy['max_allowed_amount']}"
+                    )
                 anomaly_reasons.append("Exceeds policy maximum limit")
 
             if amount_usd > float(policy["require_attachment_above"]) and not has_attachment:
-                compliance_issues.append(
-                    f"Supporting attachment required above ${policy['require_attachment_above']} USD"
-                )
+                if rtype == "leave_request":
+                    compliance_issues.append(
+                        f"Supporting medical/leave certificate required for leave exceeding {float(policy['require_attachment_above']):g} days"
+                    )
+                else:
+                    compliance_issues.append(
+                        f"Supporting attachment required above ${policy['require_attachment_above']} USD"
+                    )
 
         # Statistical outlier check against historical approved baseline
         if rtype in self.type_amount_stats:
@@ -327,10 +337,16 @@ class LocalAIEngine:
 
         explanation_parts = []
         if auto_approve_eligible:
-            curr_str = f" ({amount} {currency} [~${amount_usd:.2f} USD])" if currency != "USD" else f" (${amount})"
-            explanation_parts.append(
-                f"Eligible for auto-approval (amount{curr_str} <= policy threshold ${policy['auto_approve_max_amount']}, low risk {risk_score})."
-            )
+            if rtype == "leave_request":
+                days_label = "day" if amount == 1 else "days"
+                explanation_parts.append(
+                    f"Eligible for auto-approval (leave duration {amount:g} {days_label} <= policy threshold {float(policy['auto_approve_max_amount']):g} days, low risk {risk_score})."
+                )
+            else:
+                curr_str = f" ({amount} {currency} [~${amount_usd:.2f} USD])" if currency != "USD" else f" (${amount})"
+                explanation_parts.append(
+                    f"Eligible for auto-approval (amount{curr_str} <= policy threshold ${policy['auto_approve_max_amount']}, low risk {risk_score})."
+                )
         else:
             explanation_parts.append(
                 f"AI recommends '{recommendation}' (approval likelihood {approve_prob:.0%}, risk score {risk_score})."
