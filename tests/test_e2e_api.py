@@ -20,7 +20,10 @@ def test_auto_approval_for_low_risk_request(client):
     assert res.status_code == 201
     body = res.get_json()
     assert body["status"] == "approved"
-    assert body["ai_evaluation"]["auto_approve_eligible"] is True
+    assert "ai_evaluation" not in body
+    mgr_hdr = auth_header(client, "rohan.mehta", "MgrPass#2026")
+    detail = client.get(f"/api/requests/{body['request_id']}", headers=mgr_hdr).get_json()["request"]
+    assert detail["auto_approved"] is True
 
 
 def test_sequential_multi_level_approval_and_attachment(client):
@@ -123,9 +126,16 @@ def test_anomaly_detection_chat_sweep_export_and_audit(client):
         json={"message": "Submit urgent expense report for $9500 at casino lounge unverified"},
     )
     assert chat_res.status_code == 201
-    chat_data = chat_res.get_json()["data"]
+    chat_json = chat_res.get_json()
+    chat_data = chat_json["data"]
     assert chat_data["status"] == "flagged"
-    assert chat_data["ai_evaluation"]["is_anomaly"] is True
+    assert "ai_evaluation" not in chat_data
+    assert "risk score" not in chat_json["reply"].lower()
+    assert "approval likelihood" not in chat_json["reply"].lower()
+    assert "ai recommends" not in chat_json["reply"].lower()
+    assert "anomaly alerts" not in chat_json["reply"].lower()
+    admin_detail = client.get(f"/api/requests/{chat_data['request_id']}", headers=admin_hdr).get_json()["request"]
+    assert admin_detail["is_anomaly"] is True
 
     notifs = client.get("/api/notifications", headers=admin_hdr).get_json()["notifications"]
     assert any(n["category"] == "anomaly_alert" for n in notifs)

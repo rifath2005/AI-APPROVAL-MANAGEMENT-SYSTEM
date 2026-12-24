@@ -16,6 +16,13 @@ BASE_DIR = Path(__file__).resolve().parent
 def load_env():
     env_file = BASE_DIR / ".env"
     if env_file.is_file():
+        try:
+            from dotenv import load_dotenv
+            load_dotenv(env_file)
+            return
+        except ImportError:
+            pass
+
         with open(env_file, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -25,6 +32,20 @@ def load_env():
                     v = v.strip().strip("\"'")
                     if k and k not in os.environ:
                         os.environ[k] = v
+
+
+def check_dependencies():
+    print("\n--- 0. Python Module Dependencies Check ---")
+    required = ["flask", "sklearn", "numpy", "pytest", "gunicorn", "dotenv", "requests"]
+    all_ok = True
+    for mod in required:
+        try:
+            __import__(mod)
+            print(f"[OK] Module '{mod}' installed and loadable")
+        except ImportError:
+            print(f"[FAIL] Missing module '{mod}'. Run: pip install -r requirements.txt")
+            all_ok = False
+    return all_ok
 
 
 def check_database():
@@ -139,9 +160,10 @@ if __name__ == "__main__":
     print("=" * 60)
     print("   APPROVAL MANAGEMENT SYSTEM (AMS) — DIAGNOSTIC CHECK")
     print("=" * 60)
+    dep_ok = check_dependencies()
     db_ok = check_database()
     ai_ok = check_groq_ai()
     sb_ok = check_supabase()
     print("\n" + "=" * 60)
-    print(f"STATUS SUMMARY: Database={'PASS' if db_ok else 'FAIL'} | AI={'PASS' if ai_ok else 'FAIL'} | Storage={'PASS' if sb_ok else 'FAIL'}")
+    print(f"STATUS SUMMARY: Dependencies={'PASS' if dep_ok else 'FAIL'} | Database={'PASS' if db_ok else 'FAIL'} | AI={'PASS' if ai_ok else 'FAIL'} | Storage={'PASS' if sb_ok else 'FAIL'}")
     print("=" * 60)

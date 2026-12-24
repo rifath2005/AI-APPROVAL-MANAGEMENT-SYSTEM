@@ -242,3 +242,108 @@ def test_client_validation_markup_and_gates(client):
     assert "At least one numeric digit (0–9)" in html
     assert "At least one special character (!@#$%^&amp;*)" in html
 
+
+def test_admin_user_suspend_controls_and_reason_reflection(client):
+    """Verify admin can suspend any user with reason, reflect reason to user upon login, and reactivate."""
+    admin_hdr = auth_header(client, "sysadmin", "AdminGate#2026", is_admin=True)
+    req_hdr = auth_header(client, "nadia.patel", "ReqPass#2026")
+
+    # 1. Admin lists all users and sees active status
+    users_res = client.get("/api/users", headers=admin_hdr)
+    assert users_res.status_code == 200
+    users = users_res.get_json()["users"]
+    nadia = next(u for u in users if u["username"] == "nadia.patel")
+    sysadmin = next(u for u in users if u["username"] == "sysadmin")
+    assert nadia["status"] == "active"
+    assert nadia["is_active"] == 1
+
+    # 2. Admin cannot suspend their own admin account
+    self_suspend = client.post(
+        f"/api/users/{sysadmin['id']}/suspend",
+        headers=admin_hdr,
+        json={"reason": "Self test"},
+    )
+    assert self_suspend.status_code == 400
+    assert "cannot suspend their own" in self_suspend.get_json()["error"].lower()
+
+    # 3. Non-admin cannot suspend users
+    unauth_suspend = client.post(
+        f"/api/users/{nadia['id']}/suspend",
+        headers=req_hdr,
+        json={"reason": "Unauthorized attempt"},
+    )
+    assert unauth_suspend.status_code == 403
+
+    # 4. Admin suspends Nadia's account with specific reason
+    reason_text = "Security Policy Violation: Repeated unusual access hours"
+    suspend_res = client.post(
+        f"/api/users/{nadia['id']}/suspend",
+        headers=admin_hdr,
+        json={"reason": reason_text},
+    )
+    assert suspend_res.status_code == 200
+    data = suspend_res.get_json()
+    assert data["status"] == "suspended"
+    assert data["is_active"] is False
+    assert data["suspension_reason"] == reason_text
+
+    # 5. User list shows suspended status and suspension reason
+    users_after = client.get("/api/users", headers=admin_hdr).get_json()["users"]
+    nadia_after = next(u for u in users_after if u["id"] == nadia["id"])
+    assert nadia_after["status"] == "suspended"
+    assert nadia_after["is_active"] == 0
+    assert nadia_after["suspension_reason"] == reason_text
+    assert nadia_after["suspended_by_username"] == "sysadmin"
+
+    # 6. Nadia attempts to sign in; login blocks and clearly displays the exact suspension reason
+    blocked_login = client.post(
+        "/api/auth/login",
+        json={"email": "nadia.patel@company.com", "password": "ReqPass#2026", "portal": "requester"},
+    )
+    assert blocked_login.status_code == 403
+    blocked_json = blocked_login.get_json()
+    assert blocked_json["account_status"] == "suspended"
+    assert blocked_json["status"] == "suspended"
+    assert reason_text in blocked_json["error"]
+    assert blocked_json["suspension_reason"] == reason_text
+
+    # 7. Active session of suspended user is immediately blocked with suspension reason
+    live_request = client.get("/api/auth/me", headers=req_hdr)
+    assert live_request.status_code == 403
+    assert "suspended" in live_request.get_json()["error"].lower()
+    assert reason_text in live_request.get_json()["suspension_reason"]
+
+    # 8. Admin reactivates Nadia's account
+    reactivate_res = client.post(
+        f"/api/users/{nadia['id']}/reactivate",
+        headers=admin_hdr,
+        json={},
+    )
+    assert reactivate_res.status_code == 200
+    assert reactivate_res.get_json()["status"] == "active"
+    assert reactivate_res.get_json()["is_active"] is True
+
+    # 9. Nadia can now log in again successfully
+    login_ok = client.post(
+        "/api/auth/login",
+        json={"email": "nadia.patel@company.com", "password": "ReqPass#2026", "portal": "requester"},
+    )
+    assert login_ok.status_code == 200
+    assert login_ok.get_json()["user"]["username"] == "nadia.patel"
+
+    # 10. Audit trail has recorded USER_SUSPENDED and USER_REACTIVATED
+    audit_res = client.get("/api/audit", headers=admin_hdr).get_json()
+    actions = [a["action"] for a in audit_res["audit_logs"]]
+    assert "USER_SUSPENDED" in actions
+    assert "USER_REACTIVATED" in actions
+
+
+def test_login_email_edit_closes_password_section(client):
+    """Verify login email input handler closes password section if email is erased or changed."""
+    js_resp = client.get("/static/js/app.js")
+    assert js_resp.status_code == 200
+    js_text = js_resp.data.decode("utf-8")
+    assert "isLoginPasswordOpen() && (!validateEmailFormat(emailVal) || emailVal !== verifiedEmail)" in js_text
+    assert "closeLoginPasswordSection();" in js_text
+
+

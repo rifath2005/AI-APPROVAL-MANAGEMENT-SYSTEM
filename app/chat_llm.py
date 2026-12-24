@@ -11,7 +11,8 @@ import re
 import urllib.error
 import urllib.request
 
-from .ai_engine import parse_chat_command
+from .ai_engine import extract_nlp_metadata, parse_chat_command
+from .currency import normalize_currency
 from .security import ROLE_CAPABILITIES
 
 DEFAULT_MODELS = {
@@ -107,6 +108,7 @@ def build_project_system_prompt(db, user: dict) -> str:
             "require_attachment_above": p["require_attachment_above"],
             "max_allowed_amount": p["max_allowed_amount"],
             "blocked_keywords": json.loads(p["blocked_keywords_json"] or "[]"),
+            "hr_allow_auto_approval": bool(p["hr_allow_auto_approval"] if "hr_allow_auto_approval" in p.keys() else 0),
         }
         for p in db.execute("SELECT * FROM policies WHERE is_active = 1").fetchall()
     ]
@@ -159,7 +161,7 @@ def build_project_system_prompt(db, user: dict) -> str:
     return (
         "You are the AI Assistant for the Approval Management System using AI.\n"
         "Respond ONLY with a valid JSON object (no markdown fences) matching one of these intents:\n"
-        "1. submit_request: {\"intent\":\"submit_request\",\"request_type\":\"expense_report|leave_request|purchase_order\",\"title\":\"...\",\"description\":\"...\",\"amount\":number,\"currency\":\"USD\",\"urgency\":\"low|normal|high\",\"reply\":\"...\"}\n"
+        "1. submit_request: {\"intent\":\"submit_request\",\"request_type\":\"expense_report|leave_request|purchase_order\",\"title\":\"...\",\"description\":\"...\",\"amount\":number,\"currency\":\"USD|EUR|GBP|INR|CAD|AUD|JPY|SGD|Days\",\"urgency\":\"low|normal|high\",\"reply\":\"...\"}\n"
         "2. check_status: {\"intent\":\"check_status\",\"request_id\":number,\"reply\":\"...\"}\n"
         "3. list_my_requests: {\"intent\":\"list_my_requests\",\"reply\":\"...\"}\n"
         "4. list_pending: {\"intent\":\"list_pending\",\"reply\":\"...\"}\n"
@@ -170,7 +172,8 @@ def build_project_system_prompt(db, user: dict) -> str:
         "Rules:\n"
         "- Never approve/reject if user's role is 'requester'; explain RBAC restriction via intent 'policy_qa'.\n"
         "- Ground policy answers strictly in active_policies and active_workflows.\n"
-        "- For leave requests, amount represents number of days.\n"
+        "- For leave requests, amount represents number of days and currency must be 'Days'.\n"
+        "- Extract the exact currency mentioned by the user (e.g. rupees/INR -> 'INR', euros/EUR -> 'EUR', pounds/GBP -> 'GBP', yen/JPY -> 'JPY', CAD, AUD, SGD; default to 'USD' only if no currency is mentioned). Keep amount in the original currency.\n"
         f"Live Project Context:\n{json.dumps(context_blob)}"
     )
 
@@ -269,6 +272,14 @@ def interpret_chat_with_project_llm(db, user: dict, message: str, config: dict) 
             )
         parsed = _extract_json_object(raw)
         if parsed and parsed.get("intent"):
+            if parsed.get("intent") == "submit_request":
+                nlp_check = extract_nlp_metadata(message)
+                curr = normalize_currency(parsed.get("currency"))
+                if parsed.get("request_type") == "leave_request":
+                    curr = "Days"
+                elif curr == "USD" and nlp_check.get("currency") not in (None, "USD", "Days"):
+                    curr = nlp_check["currency"]
+                parsed["currency"] = curr
             parsed["_engine"] = f"{provider}:{config['model']}"
             return parsed
         return {

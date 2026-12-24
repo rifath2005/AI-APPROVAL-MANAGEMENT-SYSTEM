@@ -91,6 +91,275 @@ def update_workflow(workflow_id: int):
     return jsonify({"id": workflow_id, "execution_mode": execution_mode, "is_active": bool(is_active)})
 
 
+ROUTING_HANDLER_CONFIGS = {
+    "leave_request": {
+        "both_sequential": {
+            "name": "Standard Leave (Manager & HR)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Manager Sign-Off", "role": "manager", "sla_hours": 24},
+                {"name": "HR Verification", "role": "hr", "sla_hours": 24},
+            ],
+            "label": "Both Manager & HR (2-Step Chain)",
+            "badge": "Standard 2-Step",
+            "summary": "Sequential approval: Direct team manager signs off first, then HR conducts final verification.",
+            "flow_diagram": ["Requester", "Manager Sign-Off", "HR Verification", "Approved"],
+        },
+        "hr_only": {
+            "name": "Leave Direct (HR Only)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "HR Direct Approval", "role": "hr", "sla_hours": 24},
+            ],
+            "label": "HR Direct Only (No Manager Required)",
+            "badge": "HR Fast-Track",
+            "summary": "Leave requests are handled exclusively by HR. Requester receives permission directly from HR without manager approval.",
+            "flow_diagram": ["Requester", "HR Direct Approval", "Approved"],
+        },
+        "manager_only": {
+            "name": "Leave Direct (Manager Only)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Manager Approval", "role": "manager", "sla_hours": 24},
+            ],
+            "label": "Manager Only (Single-Step)",
+            "badge": "Manager Direct",
+            "summary": "Direct team manager has sole authority to approve leave requests without HR sign-off.",
+            "flow_diagram": ["Requester", "Manager Approval", "Approved"],
+        },
+        "both_parallel": {
+            "name": "Leave Review (Manager & HR Parallel)",
+            "execution_mode": "parallel",
+            "stages": [
+                {"name": "Manager Review", "role": "manager", "sla_hours": 24},
+                {"name": "HR Verification", "role": "hr", "sla_hours": 24},
+            ],
+            "label": "Manager & HR (Parallel Review)",
+            "badge": "Parallel",
+            "summary": "Simultaneous approval: Both Manager and HR receive approval tasks concurrently.",
+            "flow_diagram": ["Requester", "Manager & HR (Concurrent)", "Approved"],
+        },
+    },
+    "expense_report": {
+        "manager_and_finance": {
+            "name": "Standard Expense (Manager & Finance)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Manager Review", "role": "manager", "sla_hours": 24},
+                {"name": "Finance Verification", "role": "approver", "sla_hours": 48},
+            ],
+            "label": "Manager & Finance (2-Step Chain)",
+            "badge": "Standard 2-Step",
+            "summary": "Team manager reviews expense authenticity, then Finance officer disburses.",
+            "flow_diagram": ["Requester", "Manager Review", "Finance Verification", "Approved"],
+        },
+        "finance_only": {
+            "name": "Expense Direct (Finance Only)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Finance Verification", "role": "approver", "sla_hours": 48},
+            ],
+            "label": "Finance Approver Only",
+            "badge": "Finance Direct",
+            "summary": "Direct reimbursement verification by Finance department without manager step.",
+            "flow_diagram": ["Requester", "Finance Verification", "Approved"],
+        },
+        "manager_only": {
+            "name": "Expense Direct (Manager Only)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Manager Review", "role": "manager", "sla_hours": 24},
+            ],
+            "label": "Manager Only",
+            "badge": "Manager Direct",
+            "summary": "Team manager approves expenses directly within departmental budget.",
+            "flow_diagram": ["Requester", "Manager Review", "Approved"],
+        },
+    },
+    "purchase_order": {
+        "both_parallel": {
+            "name": "Purchase Order (Parallel)",
+            "execution_mode": "parallel",
+            "stages": [
+                {"name": "Department Manager Review", "role": "manager", "sla_hours": 24},
+                {"name": "Finance Approver Review", "role": "approver", "sla_hours": 36},
+            ],
+            "label": "Department Manager & Finance (Parallel)",
+            "badge": "Parallel",
+            "summary": "Department manager and Finance verify vendor terms concurrently.",
+            "flow_diagram": ["Requester", "Manager & Finance (Concurrent)", "Approved"],
+        },
+        "finance_only": {
+            "name": "Purchase Order (Finance Only)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Finance Approver Review", "role": "approver", "sla_hours": 36},
+            ],
+            "label": "Finance Approver Only",
+            "badge": "Finance Direct",
+            "summary": "Centralized procurement handled exclusively by Finance officers.",
+            "flow_diagram": ["Requester", "Finance Approver Review", "Approved"],
+        },
+        "both_sequential": {
+            "name": "Purchase Order (Sequential)",
+            "execution_mode": "sequential",
+            "stages": [
+                {"name": "Department Manager Review", "role": "manager", "sla_hours": 24},
+                {"name": "Finance Approver Review", "role": "approver", "sla_hours": 36},
+            ],
+            "label": "Manager -> Finance (Sequential)",
+            "badge": "Sequential",
+            "summary": "Manager signs off purchase justification before Finance approval.",
+            "flow_diagram": ["Requester", "Manager Review", "Finance Approver", "Approved"],
+        },
+    },
+}
+
+
+def detect_handler_mode(request_type: str, stages: list[dict], execution_mode: str) -> str:
+    roles = [s.get("role") for s in stages]
+    if request_type == "leave_request":
+        if len(roles) == 1 and roles[0] == "hr":
+            return "hr_only"
+        if len(roles) == 1 and roles[0] == "manager":
+            return "manager_only"
+        if execution_mode == "parallel":
+            return "both_parallel"
+        return "both_sequential"
+    elif request_type == "expense_report":
+        if len(roles) == 1 and roles[0] == "approver":
+            return "finance_only"
+        if len(roles) == 1 and roles[0] == "manager":
+            return "manager_only"
+        return "manager_and_finance"
+    elif request_type == "purchase_order":
+        if len(roles) == 1 and roles[0] == "approver":
+            return "finance_only"
+        if execution_mode == "sequential":
+            return "both_sequential"
+        return "both_parallel"
+    return "custom"
+
+
+@workflows_bp.route("/workflows/routing-handlers", methods=["GET"])
+@require_auth
+def get_routing_handlers():
+    """Retrieve current routing handler setups and available presets for all request types."""
+    db = get_db()
+    result = {}
+    for rtype, configs in ROUTING_HANDLER_CONFIGS.items():
+        row = db.execute(
+            "SELECT * FROM workflows WHERE request_type = ? AND is_active = 1 ORDER BY id ASC LIMIT 1",
+            (rtype,),
+        ).fetchone()
+        current_mode = "both_sequential" if rtype == "leave_request" else ("manager_and_finance" if rtype == "expense_report" else "both_parallel")
+        workflow_id = None
+        if row:
+            workflow_id = row["id"]
+            stages = json.loads(row["stages_json"])
+            exec_mode = row["execution_mode"]
+            current_mode = detect_handler_mode(rtype, stages, exec_mode)
+
+        options = []
+        for key, opt in configs.items():
+            options.append({
+                "key": key,
+                "label": opt["label"],
+                "badge": opt.get("badge", ""),
+                "summary": opt["summary"],
+                "stages": opt["stages"],
+                "execution_mode": opt["execution_mode"],
+                "flow_diagram": opt.get("flow_diagram", []),
+                "is_active": (key == current_mode),
+            })
+
+        current_opt = configs.get(current_mode, list(configs.values())[0])
+        result[rtype] = {
+            "request_type": rtype,
+            "workflow_id": workflow_id,
+            "current_mode": current_mode,
+            "current_label": current_opt["label"],
+            "current_summary": current_opt["summary"],
+            "current_badge": current_opt.get("badge", ""),
+            "options": options,
+        }
+    return jsonify({"routing_handlers": result})
+
+
+@workflows_bp.route("/workflows/routing-handlers", methods=["POST"])
+@require_roles("admin")
+def set_routing_handler():
+    """Set the approval handler configuration for a request type (e.g. HR Only vs Manager & HR)."""
+    data = request.get_json(silent=True) or {}
+    rtype = (data.get("request_type") or "").strip()
+    mode = (data.get("handler_mode") or "").strip()
+
+    if rtype not in ROUTING_HANDLER_CONFIGS:
+        return jsonify({"error": f"Invalid request_type '{rtype}'. Expected: {list(ROUTING_HANDLER_CONFIGS.keys())}"}), 400
+
+    type_configs = ROUTING_HANDLER_CONFIGS[rtype]
+    if mode not in type_configs:
+        return jsonify({"error": f"Invalid handler_mode '{mode}' for {rtype}. Expected: {list(type_configs.keys())}"}), 400
+
+    cfg = type_configs[mode]
+    db = get_db()
+    now = utcnow_iso()
+
+    # Find or update active workflow for this request type
+    row = db.execute(
+        "SELECT * FROM workflows WHERE request_type = ? AND is_active = 1 ORDER BY id ASC LIMIT 1",
+        (rtype,),
+    ).fetchone()
+
+    if row:
+        wf_id = row["id"]
+        db.execute(
+            """
+            UPDATE workflows
+            SET name = ?, execution_mode = ?, stages_json = ?
+            WHERE id = ?
+            """,
+            (cfg["name"], cfg["execution_mode"], json.dumps(cfg["stages"]), wf_id),
+        )
+    else:
+        cur = db.execute(
+            """
+            INSERT INTO workflows (name, request_type, execution_mode, min_amount, max_amount, stages_json, sla_hours, is_active, created_at)
+            VALUES (?, ?, ?, 0, 1000000, ?, 48, 1, ?)
+            """,
+            (cfg["name"], rtype, cfg["execution_mode"], json.dumps(cfg["stages"]), now),
+        )
+        wf_id = cur.lastrowid
+
+    audit_details = {
+        "request_type": rtype,
+        "handler_mode": mode,
+        "workflow_name": cfg["name"],
+        "execution_mode": cfg["execution_mode"],
+        "stages": cfg["stages"],
+    }
+    append_audit_log(
+        db, g.current_user["id"], g.current_user["username"], "ROUTING_HANDLER_CONFIGURED", "workflow", wf_id,
+        audit_details, now
+    )
+    db.commit()
+
+    msg = f"{rtype.replace('_', ' ').title()} approval routing updated to: {cfg['label']}."
+    if rtype == "leave_request" and mode == "hr_only":
+        msg = "Leave requests are now handled exclusively by HR. Requesters will get approval directly from HR without manager approval."
+
+    return jsonify({
+        "success": True,
+        "workflow_id": wf_id,
+        "request_type": rtype,
+        "handler_mode": mode,
+        "label": cfg["label"],
+        "message": msg,
+        "stages": cfg["stages"],
+        "execution_mode": cfg["execution_mode"],
+    })
+
+
 @workflows_bp.route("/policies", methods=["GET"])
 @require_auth
 def list_policies():
@@ -100,13 +369,14 @@ def list_policies():
         d = dict(r)
         d["blocked_keywords"] = json.loads(d.pop("blocked_keywords_json"))
         d["dynamic_adjustment_enabled"] = bool(d["dynamic_adjustment_enabled"])
+        d["hr_allow_auto_approval"] = bool(d.get("hr_allow_auto_approval", 0))
         d["is_active"] = bool(d["is_active"])
         result.append(d)
     return jsonify({"policies": result})
 
 
 @workflows_bp.route("/policies/<int:policy_id>", methods=["PATCH"])
-@require_roles("admin")
+@require_roles("admin", "hr")
 def update_policy(policy_id: int):
     data = request.get_json(silent=True) or {}
     db = get_db()
@@ -114,28 +384,39 @@ def update_policy(policy_id: int):
     if not row:
         return jsonify({"error": "Policy not found"}), 404
 
+    user = g.current_user
+    if user["role"] == "hr" and row["request_type"] != "leave_request":
+        return jsonify({"error": "HR role is only authorized to adjust Leave Request policies"}), 403
+
     auto_max = float(data.get("auto_approve_max_amount", row["auto_approve_max_amount"]))
     attach_above = float(data.get("require_attachment_above", row["require_attachment_above"]))
     max_allowed = float(data.get("max_allowed_amount", row["max_allowed_amount"]))
     blocked = json.dumps(data["blocked_keywords"]) if "blocked_keywords" in data else row["blocked_keywords_json"]
     dyn_enabled = 1 if data.get("dynamic_adjustment_enabled", row["dynamic_adjustment_enabled"]) else 0
+    current_hr_allow = row["hr_allow_auto_approval"] if "hr_allow_auto_approval" in row.keys() else 0
+    hr_allow = 1 if data.get("hr_allow_auto_approval", current_hr_allow) else 0
     now = utcnow_iso()
 
     db.execute(
         """
         UPDATE policies
         SET auto_approve_max_amount = ?, require_attachment_above = ?, max_allowed_amount = ?,
-            blocked_keywords_json = ?, dynamic_adjustment_enabled = ?, updated_at = ?
+            blocked_keywords_json = ?, dynamic_adjustment_enabled = ?, hr_allow_auto_approval = ?, updated_at = ?
         WHERE id = ?
         """,
-        (auto_max, attach_above, max_allowed, blocked, dyn_enabled, now, policy_id),
+        (auto_max, attach_above, max_allowed, blocked, dyn_enabled, hr_allow, now, policy_id),
     )
     append_audit_log(
         db, g.current_user["id"], g.current_user["username"], "POLICY_UPDATED", "policy", policy_id,
-        {"auto_approve_max_amount": auto_max, "max_allowed_amount": max_allowed}, now
+        {"auto_approve_max_amount": auto_max, "max_allowed_amount": max_allowed, "hr_allow_auto_approval": hr_allow}, now
     )
     db.commit()
-    return jsonify({"id": policy_id, "auto_approve_max_amount": auto_max, "max_allowed_amount": max_allowed})
+    return jsonify({
+        "id": policy_id,
+        "auto_approve_max_amount": auto_max,
+        "max_allowed_amount": max_allowed,
+        "hr_allow_auto_approval": bool(hr_allow),
+    })
 
 
 @workflows_bp.route("/policies/<int:policy_id>/apply-dynamic-rule", methods=["POST"])

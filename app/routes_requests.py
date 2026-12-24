@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import math
+import re
 from flask import Blueprint, Response, current_app, g, jsonify, request
 
 from .ai_engine import extract_nlp_metadata
+from .currency import normalize_currency, to_usd
 from .chat_llm import (
     generate_finetune_dataset,
     interpret_chat_with_project_llm,
@@ -24,20 +27,107 @@ from .workflow_engine import (
 
 requests_bp = Blueprint("requests", __name__, url_prefix="/api")
 
+AI_RESTRICTED_ROLES = ("requester", "approver")
+
+
+def _can_view_ai_details(role: str) -> bool:
+    return role not in AI_RESTRICTED_ROLES
+
+
+def _redact_request_ai_fields(req_dict: dict) -> dict:
+    req_dict["ai_recommendation"] = None
+    req_dict["ai_confidence"] = None
+    req_dict["ai_risk_score"] = None
+    req_dict["ai_explanation"] = None
+    req_dict["anomaly_score"] = None
+    req_dict["anomaly_reasons"] = []
+    return req_dict
+
 
 def _allowed_file(filename: str) -> bool:
     return "." in filename and filename.rsplit(".", 1)[1].lower() in current_app.config["ALLOWED_EXTENSIONS"]
 
 
+def _parse_non_negative_amount(raw_val) -> float | None:
+    try:
+        val = float(raw_val if raw_val not in (None, "") else 0.0)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(val) or val < 0:
+        return None
+    return val
+
+
+def _sanitize_ai_explanation(text: str) -> str:
+    if not text:
+        return text
+    # Hide statistical frequency, std-dev multipliers, and ML model internals
+    text = re.sub(
+        r"Amount \([^)]+\) is [\d\.]+x std-dev above approved [^.]+ average \([^)]+\)",
+        "Amount significantly deviates from typical spending patterns",
+        text,
+    )
+    text = re.sub(
+        r"[\d\.]+x std-dev above approved [^.]+ average \([^)]+\)",
+        "significant statistical deviation from typical patterns",
+        text,
+    )
+    text = re.sub(
+        r"IsolationForest detected multivariate deviation from historical pattern",
+        "Unusual pattern detected across request attributes",
+        text,
+    )
+    # Hide raw policy threshold limits
+    text = re.sub(
+        r"Supporting attachment required above [\$]?[\d\.,]+\s*(USD)?",
+        "Supporting documentation / receipt required",
+        text,
+    )
+    text = re.sub(
+        r"Supporting medical/leave certificate required for leave exceeding [^.;]+",
+        "Supporting medical/leave documentation required for extended duration",
+        text,
+    )
+    text = re.sub(
+        r"exceeds policy max [\$]?[\d\.,]+(\s*USD)?",
+        "exceeds standard policy limit",
+        text,
+    )
+    text = re.sub(
+        r"exceeds policy maximum allowed duration of [^.;]+",
+        "exceeds standard policy maximum duration",
+        text,
+    )
+    text = re.sub(
+        r"<=\s*policy threshold\s*[\$]?[\d\.,]+",
+        "within policy threshold guidelines",
+        text,
+    )
+    text = re.sub(
+        r"<=\s*[\d\.]+\s*days",
+        "within policy guidelines",
+        text,
+    )
+    return text
+
+
 def _serialize_request(row) -> dict:
     d = dict(row)
-    d["anomaly_reasons"] = json.loads(d.pop("anomaly_reasons_json", "[]") or "[]")
+    raw_reasons = json.loads(d.pop("anomaly_reasons_json", "[]") or "[]")
+    cleaned_reasons = []
+    for r in raw_reasons:
+        c = _sanitize_ai_explanation(str(r))
+        if c and c not in cleaned_reasons:
+            cleaned_reasons.append(c)
+    d["anomaly_reasons"] = cleaned_reasons
     d["nlp_extracted"] = json.loads(d.pop("nlp_extracted_json", "{}") or "{}")
     d["is_anomaly"] = bool(d.get("is_anomaly"))
     d["auto_approved"] = bool(d.get("auto_approved"))
     d["is_draft"] = bool(d.get("is_draft"))
     d["is_withdrawn"] = bool(d.get("is_withdrawn"))
     d["amount_usd"] = float(d.get("amount_usd") or 0.0)
+    if d.get("ai_explanation"):
+        d["ai_explanation"] = _sanitize_ai_explanation(d["ai_explanation"])
     return d
 
 
@@ -111,13 +201,19 @@ def list_requests():
         if status_filter:
             if status_filter == "withdrawn":
                 query += " AND r.is_withdrawn = 1"
+            elif status_filter == "flagged":
+                query += " AND (r.status = 'flagged' OR r.is_anomaly = 1)"
             else:
                 query += " AND r.status = ?"
                 params.append(status_filter)
 
     query += " ORDER BY r.id DESC LIMIT 200"
     rows = db.execute(query, params).fetchall()
-    return jsonify({"requests": [_serialize_request(r) for r in rows]})
+    requests_list = [_serialize_request(r) for r in rows]
+    if not _can_view_ai_details(role):
+        for req in requests_list:
+            _redact_request_ai_fields(req)
+    return jsonify({"requests": requests_list})
 
 
 @requests_bp.route("/requests/<int:request_id>", methods=["GET"])
@@ -174,8 +270,12 @@ def get_request_detail(request_id: int):
         ).fetchall()
     ]
 
+    req_data = _serialize_request(row)
+    if not _can_view_ai_details(user["role"]):
+        _redact_request_ai_fields(req_data)
+
     return jsonify({
-        "request": _serialize_request(row),
+        "request": req_data,
         "tasks": tasks,
         "approvals": approvals,
         "attachments": attachments,
@@ -222,6 +322,10 @@ def create_request():
         payload["request_type"] = nlp_meta["request_type"]
     if payload.get("amount") in (None, ""):
         payload["amount"] = nlp_meta["amount"]
+    parsed_amt = _parse_non_negative_amount(payload.get("amount"))
+    if parsed_amt is None:
+        return jsonify({"error": "amount must be a valid non-negative number"}), 400
+    payload["amount"] = parsed_amt
     if not payload.get("urgency"):
         payload["urgency"] = nlp_meta["urgency"]
 
@@ -251,6 +355,9 @@ def create_request():
                 {"filename": stored["original_filename"], "size_bytes": len(file_bytes), "backend": stored["backend"]}
             )
         db.commit()
+
+    if not _can_view_ai_details(user["role"]):
+        result.pop("ai_evaluation", None)
 
     return jsonify(result), 201
 
@@ -327,6 +434,8 @@ def save_storage_config():
 @require_auth
 def submit_draft_route(request_id: int):
     res, code = submit_draft(get_db(), g.current_user, request_id)
+    if code == 200 and not _can_view_ai_details(g.current_user["role"]):
+        res.pop("ai_evaluation", None)
     return jsonify(res), code
 
 
@@ -351,16 +460,18 @@ def edit_draft_request(request_id: int):
         return jsonify({"error": "Access denied"}), 403
 
     data = request.get_json(silent=True) or {}
-    title = data.get("title", req["title"]).strip()
-    description = data.get("description", req["description"]).strip()
-    amount = float(data.get("amount", req["amount"]) or 0.0)
-    currency = (data.get("currency", req["currency"]) or "USD").upper()
-    department = data.get("department", req["department"]).strip()
-    urgency = data.get("urgency", req["urgency"]).strip()
-    request_type = data.get("request_type", req["request_type"]).strip()
+    title = (data.get("title", req["title"]) or "").strip()
+    description = (data.get("description", req["description"]) or "").strip()
+    parsed_amt = _parse_non_negative_amount(data.get("amount", req["amount"]))
+    if parsed_amt is None:
+        return jsonify({"error": "amount must be a valid non-negative number"}), 400
+    amount = parsed_amt
+    request_type = (data.get("request_type", req["request_type"]) or "expense_report").strip()
+    currency = "Days" if request_type == "leave_request" else normalize_currency(data.get("currency", req["currency"]))
+    department = (data.get("department", req["department"]) or "General").strip()
+    urgency = (data.get("urgency", req["urgency"]) or "normal").strip()
     now = utcnow_iso()
 
-    from .currency import to_usd
     amount_usd = to_usd(amount, currency)
 
     db.execute(
@@ -545,12 +656,37 @@ def chat_command():
             parsed["description"] = message
         parsed.setdefault("request_type", "expense_report")
         parsed.setdefault("amount", 0.0)
-        parsed.setdefault("currency", "USD")
+        parsed["currency"] = (
+            "Days"
+            if parsed["request_type"] == "leave_request"
+            else normalize_currency(parsed.get("currency"))
+        )
         res = submit_and_route_request(db, user, parsed, has_attachment=False)
+        amount_val = float(parsed.get("amount") or 0.0)
+        curr = parsed["currency"]
+        amount_usd = to_usd(amount_val, curr)
+        res["request_type"] = parsed["request_type"]
+        res["amount"] = amount_val
+        res["currency"] = curr
+        res["amount_usd"] = amount_usd
+        if curr == "Days":
+            amt_label = f"{amount_val:g} {'Day' if amount_val == 1 else 'Days'}"
+        elif curr != "USD":
+            amt_label = f"{amount_val:g} {curr} (~${amount_usd:.2f} USD)"
+        else:
+            amt_label = f"{amount_val:g} USD"
+        if _can_view_ai_details(user["role"]):
+            reply = (
+                f"Created Request #{res['request_id']} ({parsed['request_type']}, {amt_label}). "
+                f"Status: {res['status']}. {res['ai_evaluation']['explanation']}"
+            )
+        else:
+            reply = f"Created Request #{res['request_id']} ({parsed['request_type']}, {amt_label}). Status: {res['status']}."
+            res.pop("ai_evaluation", None)
         return jsonify({
             "intent": intent,
             "engine": engine,
-            "reply": f"Created Request #{res['request_id']} ({parsed['request_type']}, {parsed['amount']} {parsed['currency']}). Status: {res['status']}. {res['ai_evaluation']['explanation']}",
+            "reply": reply,
             "data": res,
         }), 201
 

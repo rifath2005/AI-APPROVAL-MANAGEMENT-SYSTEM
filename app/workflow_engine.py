@@ -5,7 +5,7 @@ import os
 from datetime import datetime, timezone
 
 from .ai_engine import ai_engine
-from .currency import to_usd
+from .currency import normalize_currency, to_usd
 from .db import append_audit_log, utcnow_iso
 
 REJECTION_REASONS = [
@@ -132,9 +132,9 @@ def submit_and_route_request(db, user: dict, payload: dict, has_attachment: bool
     amount = float(payload.get("amount") or 0.0)
     raw_curr = payload.get("currency")
     if request_type == "leave_request":
-        currency = "Days" if not raw_curr or raw_curr.upper() in ("USD", "", "DAYS") else raw_curr
+        currency = "Days" if not raw_curr or str(raw_curr).upper() in ("USD", "", "DAYS", "DAY") else normalize_currency(raw_curr)
     else:
-        currency = (raw_curr or "USD").upper()
+        currency = normalize_currency(raw_curr)
     amount_usd = to_usd(amount, currency)
     title = payload.get("title", "").strip()
     description = payload.get("description", "").strip()
@@ -177,6 +177,7 @@ def submit_and_route_request(db, user: dict, payload: dict, has_attachment: bool
             "amount": amount,
             "currency": currency,
             "urgency": urgency,
+            "requester_id": user["id"],
         },
         has_attachment=has_attachment,
     )
@@ -185,6 +186,13 @@ def submit_and_route_request(db, user: dict, payload: dict, has_attachment: bool
     wf_id = workflow["id"] if workflow else None
     sla_hours = int(workflow["sla_hours"]) if workflow else 48
     due_at = utcnow_iso(offset_hours=sla_hours)
+
+    # Core logic: AI auto-approves routine leave requests within policy threshold
+    if request_type == "leave_request":
+        leave_pol = db.execute("SELECT * FROM policies WHERE request_type = 'leave_request' AND is_active = 1 ORDER BY id DESC LIMIT 1").fetchone()
+        hr_allowed = bool(leave_pol["hr_allow_auto_approval"]) if leave_pol and "hr_allow_auto_approval" in leave_pol.keys() else True
+        if not hr_allowed:
+            ai_eval["auto_approve_eligible"] = False
 
     if ai_eval["auto_approve_eligible"]:
         initial_status = "approved"
@@ -360,6 +368,7 @@ def submit_draft(db, user: dict, request_id: int) -> tuple[dict, int]:
             "amount": amount,
             "currency": currency,
             "urgency": req["urgency"],
+            "requester_id": req["requester_id"],
         },
         has_attachment=has_attachment,
     )
@@ -368,6 +377,13 @@ def submit_draft(db, user: dict, request_id: int) -> tuple[dict, int]:
     wf_id = workflow["id"] if workflow else None
     sla_hours = int(workflow["sla_hours"]) if workflow else 48
     due_at = utcnow_iso(offset_hours=sla_hours)
+
+    # Core logic: AI auto-approves routine leave requests within policy threshold
+    if request_type == "leave_request":
+        leave_pol = db.execute("SELECT * FROM policies WHERE request_type = 'leave_request' AND is_active = 1 ORDER BY id DESC LIMIT 1").fetchone()
+        hr_allowed = bool(leave_pol["hr_allow_auto_approval"]) if leave_pol and "hr_allow_auto_approval" in leave_pol.keys() else True
+        if not hr_allowed:
+            ai_eval["auto_approve_eligible"] = False
 
     if ai_eval["auto_approve_eligible"]:
         new_status = "approved"
@@ -575,6 +591,12 @@ def process_approval_decision(
     if actor["role"] == "admin":
         task_row = db.execute(
             "SELECT * FROM approval_tasks WHERE request_id = ? AND status = 'pending' ORDER BY stage_index ASC LIMIT 1",
+            (request_id,),
+        ).fetchone()
+    elif actor["role"] == "hr" and req.get("request_type") == "leave_request":
+        # HR has primary authority to review and approve leave requests
+        task_row = db.execute(
+            "SELECT * FROM approval_tasks WHERE request_id = ? AND status = 'pending' ORDER BY (assigned_role = 'hr') DESC, stage_index ASC LIMIT 1",
             (request_id,),
         ).fetchone()
     else:

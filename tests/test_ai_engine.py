@@ -34,3 +34,31 @@ def test_predictions_and_optimizations_endpoints(client):
     opt = opt_res.get_json()
     assert "workflow_optimizations" in opt
     assert "dynamic_rule_proposals" in opt
+
+
+def test_discretionary_entertainment_auto_approval_blocked(client):
+    hdr = auth_header(client, "nadia.patel", "ReqPass#2026")
+    res = client.post(
+        "/api/requests",
+        headers=hdr,
+        json={
+            "request_type": "expense_report",
+            "title": "taking money for entertainment purpose",
+            "description": "taking money for entertainment purpose",
+            "amount": 250,
+            "currency": "USD",
+        },
+    )
+    assert res.status_code == 201
+    body = res.get_json()
+    assert body["status"] != "approved"
+    assert "ai_evaluation" not in body
+    mgr_hdr = auth_header(client, "rohan.mehta", "MgrPass#2026")
+    detail = client.get(f"/api/requests/{body['request_id']}", headers=mgr_hdr).get_json()["request"]
+    assert detail["auto_approved"] is False
+    assert detail["ai_recommendation"] in ("review", "reject")
+    assert any(
+        "entertainment" in issue.lower() or "taking money" in issue.lower()
+        for issue in [detail.get("ai_explanation") or ""]
+    )
+

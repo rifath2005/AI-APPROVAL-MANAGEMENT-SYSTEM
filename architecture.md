@@ -69,11 +69,11 @@ flowchart LR
 
 ---
 
-## 4. Architectural Gaps & Decisions Required
+## 4. Resolved Architectural Decisions (Free-Tier Implementation)
 
-> [!WARNING]
-> **Unresolved Architectural Decisions:**
-> - **Polyglot Backend vs. Unified Python Stack:** If Node.js or Java (Spring Boot) is chosen for the core backend while Python libraries (Scikit-learn, TensorFlow, PyTorch, SpaCy, NLTK) power AI/ML, an explicit internal service boundary (e.g., REST/gRPC microservice or async queue) must be designed.
-> - **Sync vs. Async Execution:** AI inference, NLP extraction, document processing, and notifications may require asynchronous task queues to keep request submission fast and responsive (`NFR-02`).
-> - **Database Split:** Relational storage fits structured workflows, RBAC, and transactional approvals, whereas unstructured request descriptions/logs may suit NoSQL or document extensions—this choice is left open.
-> - **Governance on Dynamic Rules:** Architecture must clarify whether `AI-12` (dynamic rule adjustment) auto-applies changes or stages them for administrator approval.
+> [!NOTE]
+> **Architectural Decisions Resolved via Zero-Cost Implementation:**
+> - **Unified Python Stack:** Adopted a unified Python 3.12 stack with Flask, Gunicorn, and Scikit-learn in a single in-process runtime. This avoids polyglot network overhead and microservice complexity, keeping infrastructure costs at zero.
+> - **Sync ML Inference + In-Process Async Scheduler:** Local Scikit-learn models evaluate requests in <15ms synchronously. Background deadline sweeps and SLA escalations execute asynchronously on an in-process daemon thread (`app/scheduler.py`), eliminating the need for paid Redis/Celery brokers.
+> - **Storage & Database Split:** SQLite in WAL mode (`journal_mode=WAL`) handles structured transactions, RBAC, and hash-chained audit trails locally with zero hosting cost. Supporting documents are managed by a dual storage adapter (local disk fallback with optional free-tier Supabase Object Storage).
+> - **Governance on Dynamic Rules:** `AI-12` dynamic rule adjustments are staged as empirical proposals based on historical approval/rejection rates. Changes require explicit one-click Administrator authorization via `/api/policies/<id>/apply-dynamic-rule`, which logs a tamper-evident audit record.

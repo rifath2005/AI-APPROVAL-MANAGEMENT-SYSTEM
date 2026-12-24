@@ -3,12 +3,14 @@
 import csv
 import hashlib
 import io
+import json
 from flask import Blueprint, Response, g, jsonify, request
 
 from .ai_engine import ai_engine, analyze_workflows_and_rules, predict_bottlenecks_and_forecast
 from .db import get_db
 from .security import require_auth, require_roles
 from .storage import get_storage_config
+from .scheduler import get_scheduler_status
 
 analytics_bp = Blueprint("analytics", __name__, url_prefix="/api")
 
@@ -23,6 +25,7 @@ def health():
         "database": "sqlite_wal",
         "storage_backend": storage_cfg["backend"],
         "ai_model_trained": ai_engine.is_trained,
+        "scheduler": get_scheduler_status(),
         "total_requests": req_count,
     })
 
@@ -72,6 +75,45 @@ def dashboard_metrics():
     approved = summary["approved_requests"] or 0
     auto_app = summary["auto_approved_requests"] or 0
 
+    by_department = [
+        dict(r)
+        for r in db.execute(
+            """
+            SELECT COALESCE(department, 'General') AS department,
+                   COUNT(*) AS count,
+                   COALESCE(SUM(amount), 0) AS total_amount,
+                   SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+                   SUM(CASE WHEN is_anomaly = 1 OR status = 'flagged' THEN 1 ELSE 0 END) AS anomaly_count
+            FROM requests
+            GROUP BY department
+            ORDER BY count DESC
+            """
+        ).fetchall()
+    ]
+
+    if g.current_user["role"] in ("requester", "approver"):
+        risk_breakdown = None
+    else:
+        risk_breakdown = {
+            "low_risk": db.execute("SELECT COUNT(*) AS c FROM requests WHERE (ai_risk_score < 0.35 OR ai_risk_score IS NULL) AND is_anomaly = 0").fetchone()["c"],
+            "medium_risk": db.execute("SELECT COUNT(*) AS c FROM requests WHERE ai_risk_score >= 0.35 AND ai_risk_score < 0.70 AND is_anomaly = 0").fetchone()["c"],
+            "high_risk": db.execute("SELECT COUNT(*) AS c FROM requests WHERE ai_risk_score >= 0.70 OR is_anomaly = 1").fetchone()["c"],
+        }
+
+    sla_metrics = {
+        "total_tasks": db.execute("SELECT COUNT(*) AS c FROM approval_tasks").fetchone()["c"],
+        "completed_tasks": db.execute("SELECT COUNT(*) AS c FROM approval_tasks WHERE status IN ('approved', 'rejected')").fetchone()["c"],
+        "overdue_tasks": db.execute("SELECT COUNT(*) AS c FROM approval_tasks WHERE status IN ('pending', 'waiting') AND due_at < datetime('now')").fetchone()["c"],
+        "escalated_tasks": db.execute("SELECT COUNT(*) AS c FROM approval_tasks WHERE is_escalated = 1").fetchone()["c"],
+    }
+
+    financial_overview = {
+        "total_amount": float(summary["total_amount"] or 0),
+        "approved_amount": float(db.execute("SELECT COALESCE(SUM(amount), 0) AS a FROM requests WHERE status = 'approved'").fetchone()["a"]),
+        "flagged_amount": float(db.execute("SELECT COALESCE(SUM(amount), 0) AS a FROM requests WHERE is_anomaly = 1 OR status = 'flagged'").fetchone()["a"]),
+        "pending_amount": float(db.execute("SELECT COALESCE(SUM(amount), 0) AS a FROM requests WHERE status IN ('pending', 'in_review')").fetchone()["a"]),
+    }
+
     return jsonify({
         "summary": {
             **dict(summary),
@@ -81,6 +123,10 @@ def dashboard_metrics():
         },
         "by_type": by_type,
         "by_status": by_status,
+        "by_department": by_department,
+        "risk_breakdown": risk_breakdown,
+        "sla_metrics": sla_metrics,
+        "financial_overview": financial_overview,
     })
 
 
@@ -107,12 +153,14 @@ def export_csv():
     start_date = request.args.get("start_date")
     end_date = request.args.get("end_date")
 
-    query = """
+    include_ai_cols = g.current_user["role"] != "approver"
+    ai_select = "r.ai_recommendation, r.ai_risk_score, r.is_anomaly," if include_ai_cols else ""
+    query = f"""
         SELECT r.id, u.username AS requester_username, u.full_name AS requester_name,
                r.department, r.request_type, r.title, r.amount, r.currency,
                COALESCE(r.amount_usd, r.amount) AS amount_usd,
                r.status, COALESCE(r.rejection_reason, '') AS rejection_reason,
-               r.urgency, r.ai_recommendation, r.ai_risk_score, r.is_anomaly,
+               r.urgency, {ai_select}
                r.auto_approved, r.created_at, COALESCE(r.completed_at, '') AS completed_at
         FROM requests r
         JOIN users u ON u.id = r.requester_id
@@ -141,13 +189,15 @@ def export_csv():
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow([
+    headers = [
         "Request ID", "Requester Username", "Requester Name", "Department",
         "Category", "Title", "Amount", "Currency", "Amount (USD)",
         "Status", "Rejection / Cancellation Reason", "Urgency",
-        "AI Recommendation", "AI Risk Score", "Anomaly Flag",
-        "Auto-Approved", "Created At", "Completed At",
-    ])
+    ]
+    if include_ai_cols:
+        headers.extend(["AI Recommendation", "AI Risk Score", "Anomaly Flag"])
+    headers.extend(["Auto-Approved", "Created At", "Completed At"])
+    writer.writerow(headers)
     for r in rows:
         writer.writerow(list(r))
 
@@ -206,7 +256,14 @@ def role_dashboard():
         recent = [
             dict(r)
             for r in db.execute(
-                "SELECT id, title, request_type, amount, currency, status, auto_approved, created_at FROM requests WHERE requester_id = ? ORDER BY id DESC LIMIT 8",
+                """
+                SELECT r.id, r.title, r.request_type, r.amount, r.currency, r.status, r.auto_approved,
+                       r.created_at,
+                       (SELECT t.stage_name FROM approval_tasks t WHERE t.request_id = r.id AND t.status = 'pending' ORDER BY t.stage_index ASC LIMIT 1) AS current_stage
+                FROM requests r
+                WHERE r.requester_id = ?
+                ORDER BY r.id DESC LIMIT 8
+                """,
                 (user["id"],),
             ).fetchall()
         ]
@@ -229,24 +286,77 @@ def role_dashboard():
                 (role,),
             ).fetchall()
         ]
-        flagged = [
-            dict(r)
-            for r in db.execute(
-                "SELECT id, title, request_type, amount, currency, ai_risk_score, created_at FROM requests WHERE is_anomaly = 1 AND status IN ('flagged', 'in_review') ORDER BY id DESC LIMIT 10"
-            ).fetchall()
-        ]
+        if role == "approver":
+            for item in queue:
+                item["ai_recommendation"] = None
+                item["ai_risk_score"] = None
+        flagged_rows = db.execute(
+            """
+            SELECT r.id, r.title, r.request_type, r.amount, r.currency, r.status,
+                   r.ai_recommendation, r.ai_risk_score, r.anomaly_score, r.anomaly_reasons_json,
+                   r.ai_explanation, r.created_at, u.full_name AS requester_name, u.username AS requester_username
+            FROM requests r
+            JOIN users u ON u.id = r.requester_id
+            WHERE r.is_anomaly = 1 OR r.status = 'flagged'
+            ORDER BY r.id DESC LIMIT 15
+            """
+        ).fetchall()
+        flagged = []
+        for r in flagged_rows:
+            item = dict(r)
+            if role == "approver":
+                item.pop("anomaly_reasons_json", None)
+                item["ai_recommendation"] = None
+                item["ai_risk_score"] = None
+                item["anomaly_score"] = None
+                item["anomaly_reasons"] = []
+                item["ai_explanation"] = None
+            else:
+                item["anomaly_reasons"] = json.loads(item.pop("anomaly_reasons_json", "[]") or "[]")
+            flagged.append(item)
+
         extra = {}
         if role == "hr":
             extra["leave_count"] = db.execute(
                 "SELECT COUNT(*) AS c FROM requests WHERE request_type = 'leave_request'"
             ).fetchone()["c"]
             extra["user_count"] = db.execute("SELECT COUNT(*) AS c FROM users WHERE is_active = 1").fetchone()["c"]
+            leave_pol = db.execute(
+                "SELECT id, name, auto_approve_max_amount, require_attachment_above, max_allowed_amount, hr_allow_auto_approval FROM policies WHERE request_type = 'leave_request' AND is_active = 1 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if leave_pol:
+                extra["leave_policy"] = {
+                    "id": leave_pol["id"],
+                    "name": leave_pol["name"],
+                    "auto_approve_max_amount": leave_pol["auto_approve_max_amount"],
+                    "require_attachment_above": leave_pol["require_attachment_above"],
+                    "max_allowed_amount": leave_pol["max_allowed_amount"],
+                    "hr_allow_auto_approval": bool(leave_pol["hr_allow_auto_approval"]),
+                }
         return jsonify({"role": role, "queue": queue, "flagged": flagged, "extra": extra})
 
     # admin
     storage_cfg = get_storage_config(db)
+    admin_flagged_rows = db.execute(
+        """
+        SELECT r.id, r.title, r.request_type, r.amount, r.currency, r.status,
+               r.ai_recommendation, r.ai_risk_score, r.anomaly_score, r.anomaly_reasons_json,
+               r.ai_explanation, r.created_at, u.full_name AS requester_name, u.username AS requester_username
+        FROM requests r
+        JOIN users u ON u.id = r.requester_id
+        WHERE r.is_anomaly = 1 OR r.status = 'flagged'
+        ORDER BY r.id DESC LIMIT 20
+        """
+    ).fetchall()
+    admin_flagged = []
+    for r in admin_flagged_rows:
+        item = dict(r)
+        item["anomaly_reasons"] = json.loads(item.pop("anomaly_reasons_json", "[]") or "[]")
+        admin_flagged.append(item)
+
     return jsonify({
         "role": "admin",
+        "flagged": admin_flagged,
         "system": {
             "database": "SQLite (WAL Mode)",
             "storage_backend": storage_cfg["backend"],

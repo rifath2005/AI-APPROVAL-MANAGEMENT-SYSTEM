@@ -33,6 +33,9 @@ htmlcov/
 .nox/
 
 # Database Files (Keeps active database local and secure)
+*.db
+*.db-wal
+*.db-shm
 data/*.db
 data/*.db-wal
 data/*.db-shm

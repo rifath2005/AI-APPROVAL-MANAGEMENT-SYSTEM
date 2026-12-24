@@ -10,4 +10,4 @@ COPY run.py .
 
 EXPOSE 5050
 
-CMD ["python", "run.py"]
+CMD ["gunicorn", "--bind", "0.0.0.0:5050", "--workers", "2", "--timeout", "120", "run:app"]

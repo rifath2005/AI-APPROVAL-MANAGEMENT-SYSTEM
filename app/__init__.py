@@ -4,6 +4,7 @@ import logging
 from logging.handlers import RotatingFileHandler
 import os
 from flask import Flask, abort, redirect, render_template
+from flask_cors import CORS
 
 from .ai_engine import ai_engine
 from .config import Config
@@ -13,11 +14,23 @@ from .routes_auth import auth_bp
 from .routes_requests import requests_bp
 from .routes_workflows import workflows_bp
 
+from .scheduler import start_scheduler
+
 ALLOWED_LOGIN_PORTALS = {"staff", "admin"}
 
 
 def create_app(test_config: dict | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    CORS(
+        app,
+        resources={
+            r"/api/*": {
+                "origins": "*",
+                "methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+                "allow_headers": ["Content-Type", "Authorization", "X-LLM-API-Key", "X-LLM-Provider", "X-LLM-Model", "X-LLM-Base-Url"],
+            }
+        },
+    )
     app.config.from_object(Config)
     if test_config:
         app.config.update(test_config)
@@ -67,5 +80,8 @@ def create_app(test_config: dict | None = None) -> Flask:
     with app.app_context():
         init_db(seed=True)
         ai_engine.train_from_db(get_db())
+
+    if not app.testing:
+        start_scheduler(app)
 
     return app

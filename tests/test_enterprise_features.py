@@ -24,7 +24,7 @@ def test_multi_currency_policy_conversion(client):
     assert res_inr.status_code == 201
     body_inr = res_inr.get_json()
     assert body_inr["status"] == "approved"
-    assert body_inr["ai_evaluation"]["auto_approve_eligible"] is True
+    assert "ai_evaluation" not in body_inr
 
     # 350 EUR = ~$378 USD. Over $250 auto-approval threshold, routes to workflow.
     res_eur = client.post(

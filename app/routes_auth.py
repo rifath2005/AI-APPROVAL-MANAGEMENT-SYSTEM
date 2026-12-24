@@ -77,12 +77,35 @@ def login():
     if user and not user["is_active"]:
         login_rate_limiter.record_failure(rate_key)
         u_status = user["status"] if "status" in user.keys() else "deactivated"
+        susp_reason = user["suspension_reason"] if "suspension_reason" in user.keys() and user["suspension_reason"] else None
+
+        if u_status == "suspended" or susp_reason:
+            reason = susp_reason or "Account access suspended by administrator."
+            return jsonify({
+                "error": f"Account Access Suspended: {reason}. Please contact your administrator.",
+                "account_status": "suspended",
+                "status": "suspended",
+                "suspension_reason": reason,
+            }), 403
         if u_status == "pending_approval":
-            return jsonify({"error": "Your corporate access request is currently pending Administrator review. You will be able to sign in once an administrator approves your access."}), 403
+            return jsonify({
+                "error": "Your corporate access request is currently pending Administrator review. You will be able to sign in once an administrator approves your access.",
+                "account_status": "pending_approval",
+                "status": "pending_approval",
+            }), 403
         if u_status == "rejected":
             reason = user["rejection_reason"] if "rejection_reason" in user.keys() and user["rejection_reason"] else "Not approved by administrator."
-            return jsonify({"error": f"Your access request was rejected: {reason}"}), 403
-        return jsonify({"error": "This account is deactivated. Please contact your administrator."}), 403
+            return jsonify({
+                "error": f"Your access request was rejected: {reason}",
+                "account_status": "rejected",
+                "status": "rejected",
+                "rejection_reason": reason,
+            }), 403
+        return jsonify({
+            "error": "This account is deactivated. Please contact your administrator.",
+            "account_status": "deactivated",
+            "status": "deactivated",
+        }), 403
 
     if not user or not verify_password(password, user["password_hash"]):
         login_rate_limiter.record_failure(rate_key)
@@ -123,6 +146,15 @@ def admin_login():
     ).fetchone()
     if user and not user["is_active"]:
         login_rate_limiter.record_failure(rate_key)
+        susp_reason = user["suspension_reason"] if "suspension_reason" in user.keys() and user["suspension_reason"] else None
+        if user["status"] == "suspended" or susp_reason:
+            reason = susp_reason or "Administrator account suspended."
+            return jsonify({
+                "error": f"Administrator Access Suspended: {reason}.",
+                "account_status": "suspended",
+                "status": "suspended",
+                "suspension_reason": reason,
+            }), 403
         return jsonify({"error": "This administrator account is deactivated."}), 403
 
     if not user or not verify_password(password, user["password_hash"]):
@@ -382,7 +414,15 @@ def update_own_profile():
 def list_users():
     db = get_db()
     rows = db.execute(
-        "SELECT id, username, full_name, email, role, department, status, requested_role, is_active, created_at FROM users ORDER BY id ASC"
+        """
+        SELECT u.id, u.username, u.full_name, u.email, u.role, u.department, u.status, u.requested_role,
+               u.rejection_reason, u.suspension_reason, u.suspended_at, u.suspended_by,
+               u.is_active, u.created_at,
+               admin_u.username AS suspended_by_username
+        FROM users u
+        LEFT JOIN users admin_u ON u.suspended_by = admin_u.id
+        ORDER BY u.id ASC
+        """
     ).fetchall()
     return jsonify({"users": [dict(r) for r in rows]})
 
@@ -435,6 +475,10 @@ def update_user(user_id: int):
     if not target:
         return jsonify({"error": "User not found"}), 404
 
+    now = utcnow_iso()
+    admin_id = g.current_user["id"]
+    admin_uname = g.current_user["username"]
+
     new_role = data.get("role", target["role"])
     if new_role not in VALID_ROLES:
         return jsonify({"error": f"Invalid role. Must be one of {VALID_ROLES}"}), 400
@@ -444,7 +488,119 @@ def update_user(user_id: int):
     full_name = data.get("full_name", target["full_name"])
     email = data.get("email", target["email"])
     department = data.get("department", target["department"])
-    is_active = 1 if data.get("is_active", target["is_active"]) else 0
+
+    action = (data.get("action") or "").strip().lower()
+    if request.path.rstrip("/").endswith("/suspend"):
+        action = "suspend"
+    elif request.path.rstrip("/").endswith("/reactivate"):
+        action = "reactivate"
+
+    req_status = data.get("status")
+    is_active_param = data.get("is_active")
+
+    # Check if this is an explicit suspension/stop action
+    is_suspending = (
+        action in ("suspend", "stop")
+        or req_status == "suspended"
+        or (is_active_param is False and (data.get("suspension_reason") or data.get("reason") or req_status == "suspended"))
+    )
+
+    # Check if this is an explicit reactivation action
+    is_reactivating = (
+        action in ("activate", "reactivate")
+        or (is_active_param is True and target["status"] in ("suspended", "deactivated"))
+        or (req_status == "active" and target["status"] in ("suspended", "deactivated"))
+    )
+
+    if is_suspending:
+        if target["id"] == admin_id:
+            return jsonify({"error": "Administrators cannot suspend their own account"}), 400
+        if g.current_user["role"] == "hr" and target["role"] == "admin":
+            return jsonify({"error": "HR cannot suspend administrator accounts"}), 403
+
+        reason = (data.get("suspension_reason") or data.get("reason") or "Account access suspended by administrator").strip()
+        db.execute(
+            """
+            UPDATE users
+            SET status = 'suspended', is_active = 0, suspension_reason = ?, suspended_at = ?, suspended_by = ?,
+                full_name = ?, email = ?, role = ?, department = ?
+            WHERE id = ?
+            """,
+            (reason, now, admin_id, full_name, email, new_role, department, user_id),
+        )
+        append_audit_log(
+            db, admin_id, admin_uname, "USER_SUSPENDED", "user", user_id,
+            {"target_username": target["username"], "reason": reason, "previous_status": target["status"]},
+            now,
+        )
+        db.execute(
+            """
+            INSERT INTO notifications (user_id, request_id, category, title, message, is_read, created_at)
+            VALUES (?, NULL, 'access_suspended', 'Account Access Suspended', ?, 0, ?)
+            """,
+            (
+                user_id,
+                f"Your account access has been suspended by Administrator: {reason}. Contact your administrator if you need access restored.",
+                now,
+            ),
+        )
+        db.commit()
+        return jsonify({
+            "id": user_id,
+            "username": target["username"],
+            "role": new_role,
+            "status": "suspended",
+            "is_active": False,
+            "suspension_reason": reason,
+            "suspended_at": now,
+            "message": f"User @{target['username']} access has been suspended.",
+        })
+
+    if is_reactivating:
+        db.execute(
+            """
+            UPDATE users
+            SET status = 'active', is_active = 1, suspension_reason = NULL, suspended_at = NULL, suspended_by = NULL,
+                full_name = ?, email = ?, role = ?, department = ?
+            WHERE id = ?
+            """,
+            (full_name, email, new_role, department, user_id),
+        )
+        append_audit_log(
+            db, admin_id, admin_uname, "USER_REACTIVATED", "user", user_id,
+            {"target_username": target["username"], "previous_status": target["status"]},
+            now,
+        )
+        db.execute(
+            """
+            INSERT INTO notifications (user_id, request_id, category, title, message, is_read, created_at)
+            VALUES (?, NULL, 'access_restored', 'Account Access Restored', ?, 0, ?)
+            """,
+            (
+                user_id,
+                "Your account access has been reactivated by the Administrator. You may now sign in and use the platform.",
+                now,
+            ),
+        )
+        db.commit()
+        return jsonify({
+            "id": user_id,
+            "username": target["username"],
+            "role": new_role,
+            "status": "active",
+            "is_active": True,
+            "suspension_reason": None,
+            "message": f"User @{target['username']} account has been reactivated.",
+        })
+
+    # Standard activation/deactivation/update
+    is_active = target["is_active"]
+    if is_active_param is not None:
+        is_active = 1 if is_active_param else 0
+        if is_active == 0 and target["id"] == admin_id:
+            return jsonify({"error": "Administrators cannot deactivate their own account"}), 400
+
+    status_val = "active" if is_active == 1 else "deactivated"
 
     # Optional password reset (admin only)
     new_password = (data.get("password") or "").strip()
@@ -459,16 +615,45 @@ def update_user(user_id: int):
             (hash_password(new_password), user_id),
         )
         append_audit_log(
-            db, g.current_user["id"], g.current_user["username"], "USER_PASSWORD_RESET", "user", user_id, {}
+            db, admin_id, admin_uname, "USER_PASSWORD_RESET", "user", user_id,
+            {"target_username": target["username"]},
+            now,
         )
 
     db.execute(
-        "UPDATE users SET full_name = ?, email = ?, role = ?, department = ?, is_active = ? WHERE id = ?",
-        (full_name, email, new_role, department, is_active, user_id),
+        "UPDATE users SET full_name = ?, email = ?, role = ?, department = ?, is_active = ?, status = ? WHERE id = ?",
+        (full_name, email, new_role, department, is_active, status_val, user_id),
     )
     append_audit_log(
-        db, g.current_user["id"], g.current_user["username"], "USER_UPDATED", "user", user_id,
-        {"role": new_role, "department": department, "is_active": is_active}
+        db, admin_id, admin_uname, "USER_UPDATED", "user", user_id,
+        {"role": new_role, "department": department, "is_active": is_active, "status": status_val},
+        now,
     )
     db.commit()
-    return jsonify({"id": user_id, "role": new_role, "is_active": bool(is_active)})
+    return jsonify({
+        "id": user_id,
+        "username": target["username"],
+        "role": new_role,
+        "department": department,
+        "full_name": full_name,
+        "email": email,
+        "is_active": bool(is_active),
+        "status": status_val,
+        "suspension_reason": target["suspension_reason"] if "suspension_reason" in target.keys() else None,
+    })
+
+
+@auth_bp.route("/users/<int:user_id>/suspend", methods=["POST"])
+@require_roles("admin", "hr")
+def suspend_user(user_id: int):
+    data = request.get_json(silent=True) or {}
+    data["action"] = "suspend"
+    return update_user(user_id)
+
+
+@auth_bp.route("/users/<int:user_id>/reactivate", methods=["POST"])
+@require_roles("admin", "hr")
+def reactivate_user(user_id: int):
+    data = request.get_json(silent=True) or {}
+    data["action"] = "reactivate"
+    return update_user(user_id)

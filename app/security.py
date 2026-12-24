@@ -15,7 +15,7 @@ ROLE_CAPABILITIES = {
     "requester": ["submit_request", "view_own_requests", "chat_submit"],
     "manager": ["submit_request", "view_own_requests", "view_team_requests", "approve_request", "view_reports", "chat_submit"],
     "approver": ["submit_request", "view_own_requests", "view_assigned_approvals", "approve_request", "review_anomalies", "chat_submit"],
-    "hr": ["submit_request", "view_own_requests", "view_leave_requests", "approve_request", "manage_users", "view_reports", "chat_submit"],
+    "hr": ["submit_request", "view_own_requests", "view_leave_requests", "approve_request", "manage_users", "manage_policies", "view_reports", "chat_submit"],
     "admin": [
         "submit_request", "view_all_requests", "approve_request", "review_anomalies",
         "manage_users", "manage_workflows", "manage_policies", "view_reports", "view_audit", "chat_submit",
@@ -92,10 +92,14 @@ def get_current_user_row(db):
     if not payload:
         return None
     user = db.execute(
-        "SELECT id, username, full_name, email, role, department, is_active, created_at FROM users WHERE id = ?",
+        """
+        SELECT id, username, full_name, email, role, department, status,
+               suspension_reason, is_active, created_at
+        FROM users WHERE id = ?
+        """,
         (payload["uid"],),
     ).fetchone()
-    if not user or not user["is_active"]:
+    if not user:
         return None
     return dict(user)
 
@@ -109,6 +113,22 @@ def require_auth(fn):
         user = get_current_user_row(get_db())
         if not user:
             return jsonify({"error": "Authentication required"}), 401
+        if not user.get("is_active") or user.get("status") == "suspended":
+            u_status = user.get("status") or "deactivated"
+            susp_reason = user.get("suspension_reason")
+            if u_status == "suspended" or susp_reason:
+                reason = susp_reason or "Account access suspended by administrator."
+                return jsonify({
+                    "error": f"Account Access Suspended: {reason}",
+                    "account_status": "suspended",
+                    "status": "suspended",
+                    "suspension_reason": reason,
+                }), 403
+            return jsonify({
+                "error": "This account is deactivated. Please contact your administrator.",
+                "account_status": "deactivated",
+                "status": "deactivated",
+            }), 403
         g.current_user = user
         return fn(*args, **kwargs)
 

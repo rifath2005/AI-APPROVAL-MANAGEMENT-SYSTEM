@@ -25,6 +25,9 @@ CREATE TABLE IF NOT EXISTS users (
     rejection_reason TEXT,
     reviewed_by INTEGER,
     reviewed_at TEXT,
+    suspension_reason TEXT,
+    suspended_at TEXT,
+    suspended_by INTEGER,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
 );
@@ -51,6 +54,7 @@ CREATE TABLE IF NOT EXISTS policies (
     max_allowed_amount REAL NOT NULL DEFAULT 50000,
     blocked_keywords_json TEXT NOT NULL DEFAULT '[]',
     dynamic_adjustment_enabled INTEGER NOT NULL DEFAULT 1,
+    hr_allow_auto_approval INTEGER NOT NULL DEFAULT 1,
     is_active INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL
 );
@@ -284,6 +288,20 @@ def init_db(seed: bool = True):
         db.execute("ALTER TABLE users ADD COLUMN reviewed_by INTEGER")
     if "reviewed_at" not in user_cols:
         db.execute("ALTER TABLE users ADD COLUMN reviewed_at TEXT")
+    if "suspension_reason" not in user_cols:
+        db.execute("ALTER TABLE users ADD COLUMN suspension_reason TEXT")
+    if "suspended_at" not in user_cols:
+        db.execute("ALTER TABLE users ADD COLUMN suspended_at TEXT")
+    if "suspended_by" not in user_cols:
+        db.execute("ALTER TABLE users ADD COLUMN suspended_by INTEGER")
+
+    policy_cols = {r["name"] for r in db.execute("PRAGMA table_info(policies)").fetchall()}
+    if "hr_allow_auto_approval" not in policy_cols:
+        db.execute("ALTER TABLE policies ADD COLUMN hr_allow_auto_approval INTEGER NOT NULL DEFAULT 1")
+    else:
+        db.execute("UPDATE policies SET hr_allow_auto_approval = 1 WHERE request_type = 'leave_request' AND hr_allow_auto_approval = 0")
+
+    db.execute("UPDATE policies SET auto_approve_max_amount = MAX(auto_approve_max_amount, 3.0) WHERE request_type = 'leave_request'")
 
     if seed:
         existing_users = db.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
@@ -364,17 +382,17 @@ def seed_database(db: sqlite3.Connection, seed_mock_requests: bool | None = None
         wf_ids[rtype] = cur.lastrowid
 
     policies = [
-        ("Expense Policy", "expense_report", 250.0, 300.0, 15000.0, json.dumps(["casino", "crypto", "personal gift", "unverified"]), 1),
-        ("Leave Policy", "leave_request", 2.0, 5.0, 30.0, json.dumps(["unpaid emergency override"]), 1),
-        ("Purchase Order Policy", "purchase_order", 500.0, 1000.0, 50000.0, json.dumps(["rush cash", "offshore", "no invoice"]), 1),
+        ("Expense Policy", "expense_report", 250.0, 300.0, 15000.0, json.dumps(["casino", "crypto", "personal gift", "unverified"]), 1, 0),
+        ("Leave Policy", "leave_request", 3.0, 5.0, 30.0, json.dumps(["unpaid emergency override"]), 1, 1),
+        ("Purchase Order Policy", "purchase_order", 500.0, 1000.0, 50000.0, json.dumps(["rush cash", "offshore", "no invoice"]), 1, 0),
     ]
-    for pname, rtype, auto_max, attach_above, max_allowed, blocked, dyn in policies:
+    for pname, rtype, auto_max, attach_above, max_allowed, blocked, dyn, hr_allow in policies:
         db.execute(
             """
-            INSERT INTO policies (name, request_type, auto_approve_max_amount, require_attachment_above, max_allowed_amount, blocked_keywords_json, dynamic_adjustment_enabled, is_active, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+            INSERT INTO policies (name, request_type, auto_approve_max_amount, require_attachment_above, max_allowed_amount, blocked_keywords_json, dynamic_adjustment_enabled, hr_allow_auto_approval, is_active, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
             """,
-            (pname, rtype, auto_max, attach_above, max_allowed, blocked, dyn, now),
+            (pname, rtype, auto_max, attach_above, max_allowed, blocked, dyn, hr_allow, now),
         )
 
     if seed_mock_requests is None:

@@ -11,6 +11,13 @@ def load_env_file():
     env_file = BASE_DIR / ".env"
     if env_file.is_file():
         try:
+            from dotenv import load_dotenv
+            load_dotenv(env_file)
+            return
+        except ImportError:
+            pass
+
+        try:
             with open(env_file, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
@@ -39,6 +46,7 @@ class Config:
     TOKEN_TTL_SECONDS = 8 * 3600
     DEFAULT_SLA_HOURS = 48
     AI_RETRAIN_THRESHOLD = int(os.environ.get("AMS_AI_RETRAIN_THRESHOLD", "10"))
+    REMINDER_SWEEP_INTERVAL_SECONDS = int(os.environ.get("AMS_REMINDER_SWEEP_INTERVAL_SECONDS", "1800"))
     TEMPLATES_AUTO_RELOAD = True
     SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
     SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "").strip()

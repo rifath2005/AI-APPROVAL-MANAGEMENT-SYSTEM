@@ -15,7 +15,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LinearRegression
 from sklearn.preprocessing import StandardScaler
 
-from .currency import to_usd
+from .currency import normalize_currency, to_usd
 
 REQUEST_TYPE_MAP = {
     "expense_report": 0,
@@ -30,44 +30,72 @@ SUSPICIOUS_TERMS = {
     "unverified", "personal gift", "wire transfer", "bypass",
 }
 
+DISCRETIONARY_OR_ENTERTAINMENT_TERMS = {
+    "entertainment", "playing games", "game", "games", "gaming", "party", "club", "nightclub",
+    "bar", "drinks", "alcohol", "liquor", "beer", "wine", "cocktail", "cocktails", "pub", "lounge",
+    "leisure", "vacation", "taking money", "cash advance", "personal expense", "personal use",
+    "pocket money", "movie", "concert", "spa", "massage", "karaoke", "arcade", "bowling",
+    "golf", "resort", "amusement park", "theme park", "gift card", "voucher", "billiards",
+}
+
+VAGUE_PURPOSE_PATTERNS = [
+    r"^taking\s+money\b",
+    r"^money\s+for\b",
+    r"^cash\s+for\b",
+    r"^personal\b",
+    r"^for\s+myself\b",
+    r"^(misc|miscellaneous|stuff|things|general|expenses?)$",
+]
+
 
 def extract_nlp_metadata(text: str, fallback_type: str | None = None, fallback_amount: float | None = None) -> dict:
     """Extract structured attributes from free-text descriptions (AI-05)."""
     clean = (text or "").strip()
     lower = clean.lower()
 
-    # Detect request type
+    # Detect request type (word-boundary aware so 'laptops' doesn't match 'pto')
     detected_type = fallback_type or "expense_report"
-    if any(k in lower for k in ("leave", "vacation", "pto", "sick", "day off", "days off", "medical")):
+    if re.search(r"\b(?:leave|vacation|pto|sick|day\s+off|days\s+off|medical)\b", lower):
         detected_type = "leave_request"
-    elif any(k in lower for k in ("purchase order", "po ", "procure", "vendor", "laptop", "equipment", "stationery", "chairs", "server")):
+    elif re.search(r"\b(?:purchase\s+order|po|procure|vendor|laptop|laptops|equipment|stationery|chairs|server)\b", lower):
         detected_type = "purchase_order"
-    elif any(k in lower for k in ("expense", "reimburse", "travel", "flight", "hotel", "dinner", "lunch", "taxi", "conference", "receipt")):
+    elif re.search(r"\b(?:expense|reimburse|reimbursement|travel|flight|hotel|dinner|lunch|taxi|conference|receipt)\b", lower):
         detected_type = "expense_report"
 
-    # Extract amount / days
-    currency = "USD"
-    if "eur" in lower or "€" in clean:
-        currency = "EUR"
-    elif "gbp" in lower or "£" in clean:
-        currency = "GBP"
-    elif "inr" in lower or "₹" in clean or "rs." in lower:
-        currency = "INR"
-
+    # Extract currency and amount / days
+    currency = "Days" if detected_type == "leave_request" else "USD"
     extracted_amount = fallback_amount
-    if extracted_amount is None:
-        if detected_type == "leave_request":
-            m_days = re.search(r"(\d+(?:\.\d+)?)\s*(?:day|days)", lower)
+
+    if detected_type == "leave_request":
+        if extracted_amount is None:
+            m_days = re.search(r"(\d+(?:\.\d+)?)\s*(?:day|days)\b", lower)
             if m_days:
                 extracted_amount = float(m_days.group(1))
-        if extracted_amount is None:
-            m_curr = re.search(r"(?:[$€£₹]|usd|eur|gbp|inr)\s*([0-9][0-9,]*(?:\.\d+)?)", lower)
-            if m_curr:
-                extracted_amount = float(m_curr.group(1).replace(",", ""))
-            else:
-                m_num = re.search(r"\b([0-9][0-9,]*(?:\.\d+)?)\b", lower)
-                if m_num:
-                    extracted_amount = float(m_num.group(1).replace(",", ""))
+    else:
+        curr_token_pat = (
+            r"(?:c\$|ca\$|a\$|au\$|s\$|sg\$|us\$|[$€£₹¥]"
+            r"|\b(?:usd|eur|euros?|gbp|pounds?|sterling|inr|rs\.?|indian\s+rupees?|rupees?|cad|canadian\s+dollars?|aud|australian\s+dollars?|jpy|japanese\s+yen|yen|sgd|singapore\s+dollars?|us\s+dollars?|dollars?|bucks)\b)"
+        )
+        m_prefix = re.search(rf"({curr_token_pat})\s*([0-9][0-9,]*(?:\.\d+)?)", lower)
+        m_suffix = re.search(rf"([0-9][0-9,]*(?:\.\d+)?)\s*({curr_token_pat})", lower)
+
+        if m_prefix:
+            currency = normalize_currency(m_prefix.group(1))
+            if extracted_amount is None:
+                extracted_amount = float(m_prefix.group(2).replace(",", ""))
+        elif m_suffix:
+            currency = normalize_currency(m_suffix.group(2))
+            if extracted_amount is None:
+                extracted_amount = float(m_suffix.group(1).replace(",", ""))
+        else:
+            m_any_curr = re.search(curr_token_pat, lower)
+            if m_any_curr:
+                currency = normalize_currency(m_any_curr.group(0))
+
+    if extracted_amount is None:
+        m_num = re.search(r"\b([0-9][0-9,]*(?:\.\d+)?)\b", lower)
+        if m_num:
+            extracted_amount = float(m_num.group(1).replace(",", ""))
 
     urgency = "normal"
     if any(k in lower for k in ("urgent", "asap", "immediately", "emergency", "critical", "rush")):
@@ -255,33 +283,59 @@ class LocalAIEngine:
 
             if amount_usd > float(policy["max_allowed_amount"]):
                 if rtype == "leave_request":
-                    compliance_issues.append(
-                        f"Leave duration {amount:g} days exceeds policy maximum allowed duration of {float(policy['max_allowed_amount']):g} days"
-                    )
+                    compliance_issues.append("Leave duration exceeds policy maximum allowed duration")
                 else:
-                    compliance_issues.append(
-                        f"Amount {amount} {currency} (~${amount_usd:.2f} USD) exceeds policy max ${policy['max_allowed_amount']}"
-                    )
+                    compliance_issues.append("Amount exceeds standard policy maximum limit")
                 anomaly_reasons.append("Exceeds policy maximum limit")
 
             if amount_usd > float(policy["require_attachment_above"]) and not has_attachment:
                 if rtype == "leave_request":
-                    compliance_issues.append(
-                        f"Supporting medical/leave certificate required for leave exceeding {float(policy['require_attachment_above']):g} days"
-                    )
+                    compliance_issues.append("Supporting medical/leave certificate required for extended duration")
                 else:
-                    compliance_issues.append(
-                        f"Supporting attachment required above ${policy['require_attachment_above']} USD"
-                    )
+                    compliance_issues.append("Supporting documentation / receipt required")
+
+        # Semantic check: Discretionary / entertainment / non-routine or personal purpose check
+        if rtype != "leave_request":
+            matched_entertainment = [
+                term for term in DISCRETIONARY_OR_ENTERTAINMENT_TERMS
+                if re.search(r"\b" + re.escape(term) + r"\b", desc)
+            ]
+            clean_desc = desc.strip()
+            is_vague = any(re.search(pat, clean_desc) for pat in VAGUE_PURPOSE_PATTERNS) or len(clean_desc) < 8
+
+            if matched_entertainment:
+                compliance_issues.append(
+                    f"Discretionary/entertainment purpose detected ({', '.join(matched_entertainment)}): requires managerial review and attendee justification"
+                )
+                anomaly_reasons.append(f"Discretionary entertainment / non-routine keyword match: {', '.join(matched_entertainment)}")
+            elif is_vague:
+                compliance_issues.append("Ambiguous or vague business justification: requires reviewer clarification")
+                anomaly_reasons.append("Vague or non-specific expense justification")
+
+        # Velocity / Structuring check (anti-smurfing: multiple sub-threshold claims submitted within 24 hours)
+        requester_id = req_data.get("requester_id")
+        if requester_id and rtype != "leave_request" and policy:
+            auto_max = float(policy.get("auto_approve_max_amount", 100))
+            if amount_usd <= auto_max:
+                recent_rows = db.execute(
+                    """
+                    SELECT amount_usd FROM requests
+                    WHERE requester_id = ? AND request_type = ? AND is_draft = 0
+                      AND amount_usd <= ?
+                      AND datetime(created_at) >= datetime('now', '-24 hours')
+                    """,
+                    (requester_id, rtype, auto_max),
+                ).fetchall()
+                if len(recent_rows) >= 2:
+                    compliance_issues.append("High submission velocity: multiple sub-threshold claims submitted within 24 hours")
+                    anomaly_reasons.append("High submission velocity (potential auto-approval threshold structuring)")
 
         # Statistical outlier check against historical approved baseline
         if rtype in self.type_amount_stats:
             mean_amt, std_amt = self.type_amount_stats[rtype]
             z_score = (amount_usd - mean_amt) / std_amt
             if z_score > 2.5 and amount_usd > mean_amt * 2.5:
-                anomaly_reasons.append(
-                    f"Amount ({amount:.2f} {currency}) is {z_score:.1f}x std-dev above approved {rtype} average ({mean_amt:.2f} USD)"
-                )
+                anomaly_reasons.append("Amount significantly deviates from typical baseline spending patterns")
 
         # ML inference
         if self.is_trained:
@@ -293,7 +347,7 @@ class LocalAIEngine:
             iso_raw = float(-self.anomaly_detector.decision_function(X_num_one)[0])
             ml_anomaly_score = float(np.clip(0.5 + iso_raw, 0.0, 1.0))
             if iso_pred == -1:
-                anomaly_reasons.append("IsolationForest detected multivariate deviation from historical pattern")
+                anomaly_reasons.append("Unusual pattern detected across request attributes")
         else:
             approve_prob = 0.75 if not compliance_issues else 0.25
             ml_anomaly_score = 0.8 if anomaly_reasons else 0.15
@@ -326,6 +380,10 @@ class LocalAIEngine:
 
         confidence = round(float(np.clip(abs(approve_prob - 0.5) * 2 * 0.5 + 0.5, 0.5, 0.98)), 3)
 
+        is_leave = (rtype == "leave_request")
+        hr_allowed = bool(policy.get("hr_allow_auto_approval", 1)) if policy else True
+
+        # Core logic: AI auto-approves routine low-risk requests within policy threshold
         auto_approve_eligible = bool(
             policy
             and not is_anomaly
@@ -333,20 +391,26 @@ class LocalAIEngine:
             and amount_usd <= float(policy["auto_approve_max_amount"])
             and recommendation == "approve"
             and risk_score <= 0.35
+            and (not is_leave or hr_allowed)
         )
 
         explanation_parts = []
         if auto_approve_eligible:
-            if rtype == "leave_request":
+            if is_leave:
                 days_label = "day" if amount == 1 else "days"
                 explanation_parts.append(
-                    f"Eligible for auto-approval (leave duration {amount:g} {days_label} <= policy threshold {float(policy['auto_approve_max_amount']):g} days, low risk {risk_score})."
+                    f"AI auto-accepted: leave request ({amount:g} {days_label}) complies with routine leave policy guidelines (low risk {risk_score})."
                 )
             else:
-                curr_str = f" ({amount} {currency} [~${amount_usd:.2f} USD])" if currency != "USD" else f" (${amount})"
+                curr_str = f" ({amount} {currency})" if currency != "USD" else f" (${amount})"
                 explanation_parts.append(
-                    f"Eligible for auto-approval (amount{curr_str} <= policy threshold ${policy['auto_approve_max_amount']}, low risk {risk_score})."
+                    f"Eligible for auto-approval (amount{curr_str} complies with standard policy guidelines, low risk {risk_score})."
                 )
+        elif is_leave and not hr_allowed and amount_usd <= float(policy["auto_approve_max_amount"]) and recommendation == "approve":
+            days_label = "day" if amount == 1 else "days"
+            explanation_parts.append(
+                f"Routine leave duration ({amount:g} {days_label}) complies with policy guidelines, but requires manual review because HR allowance is disabled; routed to Manager & HR verification."
+            )
         else:
             explanation_parts.append(
                 f"AI recommends '{recommendation}' (approval likelihood {approve_prob:.0%}, risk score {risk_score})."

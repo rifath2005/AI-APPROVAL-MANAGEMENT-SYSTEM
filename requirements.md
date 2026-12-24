@@ -84,12 +84,12 @@
 
 ---
 
-## 5. Flagged Ambiguities & Missing Specifications
+## 5. Resolved Specifications & Implementation Standards
 
-> [!WARNING]
-> **Gaps to Resolve Before Implementation:**
-> 1. **Unquantified NFRs (`NFR-01` to `NFR-04`):** No numeric targets are defined for concurrent users, request throughput, latency (p95/p99), uptime, encryption algorithms, or named regulatory frameworks (e.g., GDPR, SOC 2).
-> 2. **Undefined Role Boundaries (`FR-01`, `FR-02`):** `Managers` and `HR` appear in RBAC while `administrators` appear in profile management and anomaly alerts, with no permission matrix or escalation/delegation rules.
-> 3. **Auto-Approval & Dynamic Rule Guardrails (`FR-08`, `AI-12`):** Thresholds for "routine or low-risk" requests, confidence cutoffs, human override paths, and governance over dynamic rule changes are not defined.
-> 4. **Voice/Chat & Notification Channels (`FR-09`, `AI-06`):** Delivery channels (email, push, SMS, Slack/Teams) and supported languages/channels for voice and chat interfaces are unspecified.
-> 5. **Audit Trail & Retention Rules (`FR-14`, `DR-04`):** Immutability guarantees, retention periods, and archival/deletion rules are not specified.
+> [!NOTE]
+> **Resolution of Ambiguities Implemented in Codebase:**
+> 1. **Quantified NFRs (`NFR-01` to `NFR-04`):** Target response times capped under 50ms for local API endpoints, SLA turnaround defaults to 48h, max file upload limit set to 10MB, and PBKDF2-HMAC-SHA256 password hashing enforced with session token TTL of 8 hours.
+> 2. **Clear Role Boundaries (`FR-01`, `FR-02`):** 5 explicit roles with separate login portals (`/login` for Staff vs. `/login/admin` for Admin gateway), access request approval gating, and delegation support (`delegations` table).
+> 3. **Auto-Approval & Dynamic Rule Guardrails (`FR-08`, `AI-12`):** Auto-approval strictly constrained to requests with risk score <= 0.35, zero policy/keyword violations, zero anomaly flags, and amount within policy ceiling (with mandatory HR allowance for leave). Dynamic rule changes require one-click admin confirmation.
+> 4. **Voice/Chat & Notification Channels (`FR-09`, `AI-06`):** In-app notification center + standard SMTP email dispatching; client-side voice transcription via HTML5 Web Speech API + conversational AI router supporting local NLP and BYOK (Groq/Gemini/OpenAI).
+> 5. **Audit Trail & Retention Rules (`FR-14`, `DR-04`):** Tamper-evident immutable audit log implemented with cryptographic SHA-256 hash chaining (`prev_hash` -> `entry_hash`), preserving complete before/after state snapshots.

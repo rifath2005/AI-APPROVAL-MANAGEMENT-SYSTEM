@@ -72,3 +72,72 @@ def test_finetune_dataset_export(client):
     assert r_gemini.status_code == 200
     g_lines = [json.loads(line) for line in r_gemini.data.decode().strip().splitlines()]
     assert "text_input" in g_lines[0] and "output" in g_lines[0]
+
+
+def test_chat_rupees_and_multicurrency_auto_conversion(client):
+    from app.ai_engine import extract_nlp_metadata
+
+    # Unit checks for currency & amount extraction across formats
+    assert extract_nlp_metadata("Submit expense report for 1500 rupees for team lunch")["currency"] == "INR"
+    assert extract_nlp_metadata("Submit expense report for 1500 rupees for team lunch")["amount"] == 1500.0
+    assert extract_nlp_metadata("2 laptops for 1500 rupees")["amount"] == 1500.0
+    assert extract_nlp_metadata("2 laptops for 1500 rupees")["currency"] == "INR"
+    assert extract_nlp_metadata("Reimburse ₹2,500 for cab")["currency"] == "INR"
+    assert extract_nlp_metadata("Reimburse ₹2,500 for cab")["amount"] == 2500.0
+    assert extract_nlp_metadata("Expense Rs 1200 for stationery")["currency"] == "INR"
+    assert extract_nlp_metadata("Hotel booking 500 euros")["currency"] == "EUR"
+    assert extract_nlp_metadata("Flight ticket £300")["currency"] == "GBP"
+    assert extract_nlp_metadata("Tokyo taxi 10000 yen")["currency"] == "JPY"
+    assert extract_nlp_metadata("Conference pass S$400")["currency"] == "SGD"
+    assert extract_nlp_metadata("3 days sick leave")["currency"] == "Days"
+
+    # End-to-end chat submission with 1500 rupees -> stored as INR & converted to $18.00 USD
+    req_hdr = auth_header(client, "nadia.patel", "ReqPass#2026")
+    chat_res = client.post(
+        "/api/chat",
+        headers=req_hdr,
+        json={"message": "Submit expense report for 1500 rupees for team lunch"},
+    )
+    assert chat_res.status_code == 201
+    body = chat_res.get_json()
+    assert "1500 INR (~$18.00 USD)" in body["reply"]
+    assert "1500 USD" not in body["reply"]
+    assert body["data"]["amount"] == 1500.0
+    assert body["data"]["currency"] == "INR"
+    assert body["data"]["amount_usd"] == 18.0
+    # 1500 INR ($18 USD) is under $100 auto-approval limit, so it auto-approves cleanly
+    assert body["data"]["status"] == "approved"
+
+    detail = client.get(f"/api/requests/{body['data']['request_id']}", headers=req_hdr).get_json()["request"]
+    assert detail["amount"] == 1500.0
+    assert detail["currency"] == "INR"
+    assert detail["amount_usd"] == 18.0
+
+
+def test_llm_currency_safety_net_preserves_rupees(client, monkeypatch):
+    # Even if an external LLM mistakenly returns currency='USD' for '1500 rupees',
+    # the backend safety net enforces 'INR' from the user's message.
+    def fake_openai(*args, **kwargs):
+        return json.dumps({
+            "intent": "submit_request",
+            "request_type": "expense_report",
+            "title": "Team lunch",
+            "description": "Team lunch 1500 rupees",
+            "amount": 1500,
+            "currency": "USD",
+            "urgency": "normal",
+            "reply": "Submitting expense",
+        })
+
+    monkeypatch.setattr("app.chat_llm._call_openai_compatible", fake_openai)
+    req_hdr = auth_header(client, "nadia.patel", "ReqPass#2026")
+    res = client.post(
+        "/api/chat",
+        headers={**req_hdr, "X-LLM-API-Key": "sk-test-fake", "X-LLM-Provider": "openai"},
+        json={"message": "Submit expense report for 1500 rupees for team lunch"},
+    )
+    assert res.status_code == 201
+    body = res.get_json()
+    assert body["data"]["currency"] == "INR"
+    assert body["data"]["amount_usd"] == 18.0
+    assert "1500 INR (~$18.00 USD)" in body["reply"]

@@ -23,9 +23,35 @@ CURRENCY_SYMBOLS = {
 }
 
 
+CURRENCY_ALIASES = {
+    "USD": "USD", "$": "USD", "US$": "USD", "DOLLAR": "USD", "DOLLARS": "USD", "US DOLLAR": "USD", "US DOLLARS": "USD", "BUCK": "USD", "BUCKS": "USD",
+    "EUR": "EUR", "€": "EUR", "EURO": "EUR", "EUROS": "EUR",
+    "GBP": "GBP", "£": "GBP", "POUND": "GBP", "POUNDS": "GBP", "STERLING": "GBP", "BRITISH POUND": "GBP", "BRITISH POUNDS": "GBP",
+    "INR": "INR", "₹": "INR", "RS": "INR", "RS.": "INR", "RUPEE": "INR", "RUPEES": "INR", "INDIAN RUPEE": "INR", "INDIAN RUPEES": "INR",
+    "CAD": "CAD", "C$": "CAD", "CA$": "CAD", "CANADIAN DOLLAR": "CAD", "CANADIAN DOLLARS": "CAD",
+    "AUD": "AUD", "A$": "AUD", "AU$": "AUD", "AUSTRALIAN DOLLAR": "AUD", "AUSTRALIAN DOLLARS": "AUD",
+    "JPY": "JPY", "¥": "JPY", "YEN": "JPY", "JAPANESE YEN": "JPY",
+    "SGD": "SGD", "S$": "SGD", "SG$": "SGD", "SINGAPORE DOLLAR": "SGD", "SINGAPORE DOLLARS": "SGD",
+    "DAY": "Days", "DAYS": "Days",
+}
+
+
+def normalize_currency(currency: str | None) -> str:
+    """Normalize currency symbols, names, or ISO codes to canonical currency code."""
+    raw = (currency or "").strip()
+    if not raw:
+        return "USD"
+    upper = raw.upper()
+    if upper in CURRENCY_ALIASES:
+        return CURRENCY_ALIASES[upper]
+    if upper in CURRENCY_RATES:
+        return upper
+    return "USD"
+
+
 def to_usd(amount: float | int | str | None, currency: str = "USD") -> float:
     """Convert an amount from a given currency to USD base currency."""
-    curr = (currency or "USD").upper().strip()
+    curr = normalize_currency(currency).upper()
     if curr in ("DAYS", "DAY"):
         try:
             return float(amount or 0.0)

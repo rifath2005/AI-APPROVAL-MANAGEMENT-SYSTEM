@@ -50,11 +50,11 @@ The document specifies designing API endpoints during the Design & Architecture 
 
 ---
 
-## 3. Flagged Design Ambiguities
+## 3. Design Ambiguities — Resolution Status
 
-> [!WARNING]
-> **Design Details Not Covered by the Document:**
-> - **Wireframe & Channel Scope:** Specific UI views, mobile responsiveness requirements, and which chat/voice platforms (in-app widget, Slack/Teams, phone/voice assistant) are targeted are not defined.
-> - **Workflow Edge Cases:** Rejection handling (return to requester for edit vs. terminal reject), request cancellation/amendment, approver delegation/out-of-office, and parallel quorum rules (all-approve vs. any-one-approve) are unspecified.
-> - **Document Handling:** Supported file formats, max file sizes, virus scanning, and OCR needs for uploaded supporting documentation are unstated.
-> - **AI Transparency & Dynamic Rule Approval:** How dynamic rule adjustments (`AI-12`) are previewed, approved, or rolled back by administrators is not described.
+> [!NOTE]
+> **Resolved in `UI_SPEC.md` and `app/`:**
+> - **Wireframe & Channel Scope:** Implemented as a responsive web SPA (`app/templates/index.html`, `app/static/css/styles.css`) with an in-app Voice & Chat NLP copilot panel (`#tab-submit`).
+> - **Workflow Edge Cases:** Implemented draft saving, request withdrawal, structured rejection taxonomy, out-of-office temporary delegation, and sequential/parallel stage routing (`app/workflow_engine.py`).
+> - **Document Handling:** Supported file attachments and upload endpoints are defined in `UI_SPEC.md` Section 4 and `app/routes_requests.py`.
+> - **AI Transparency & Dynamic Rule Approval:** AI risk scores, anomaly reasons, and administrator-reviewed workflow optimization proposals (`#optimizations-panel`) are surfaced in the UI.
